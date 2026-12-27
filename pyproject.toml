@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "leakwright"
+version = "1.1.0"
+description = "Command-line scanner for leaked secrets in directories, staged changes, and git history"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{name = "synthalorian"}]
+requires-python = ">=3.10"
+keywords = ["secrets", "security", "scanner", "git"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+
+[project.scripts]
+leakwright = "leakwright.cli:main"
+
+[tool.setuptools]
+packages = ["leakwright"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+leakwright = ["data/*.json"]

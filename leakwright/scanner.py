@@ -1,0 +1,357 @@
+from __future__ import annotations
+
+import bisect
+import os
+from pathlib import Path
+
+from leakwright.allowlist import Allowlist, glob_match
+from leakwright.errors import LeakwrightError
+from leakwright.gitutil import added_chunks, git_root, iter_commit_messages, iter_history_diffs, staged_diff
+from leakwright.models import Finding, Rule, ScanResult
+from leakwright.values import is_mixed, is_placeholder, is_random_enough, is_url_placeholder
+
+DEFAULT_MAX_BYTES = 10_485_760
+COMMIT_MESSAGE_PATH = "COMMIT_MESSAGE"
+MAX_FINDINGS_PER_FILE = 5000
+SKIP_DIRS = {
+    ".git",
+    ".hg",
+    ".svn",
+    ".bzr",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".eggs",
+    "site-packages",
+}
+BINARY_SUFFIXES = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".ico",
+    ".pdf",
+    ".zip",
+    ".gz",
+    ".tgz",
+    ".bz2",
+    ".7z",
+    ".exe",
+    ".dll",
+    ".so",
+    ".dylib",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".eot",
+    ".mp3",
+    ".mp4",
+    ".avi",
+    ".mov",
+    ".class",
+    ".jar",
+    ".pyc",
+    ".pyo",
+    ".o",
+    ".a",
+    ".wasm",
+    ".tar",
+}
+
+
+def scan_target(
+    path: Path,
+    rules: list[Rule],
+    allow: Allowlist,
+    *,
+    staged: bool = False,
+    history: bool = False,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    verbose: bool = False,
+) -> ScanResult:
+    if staged and history:
+        raise LeakwrightError("--staged and --history are mutually exclusive")
+    if not path.exists():
+        raise LeakwrightError(f"path does not exist: {path}")
+    if staged or history:
+        if not path.is_dir():
+            raise LeakwrightError("--staged and --history require a directory")
+        repo = git_root(path)
+        if staged:
+            return scan_staged(repo, rules, allow)
+        return scan_history(repo, rules, allow)
+    if path.is_file():
+        return _scan_files([path], path.parent, rules, allow, max_bytes=max_bytes, verbose=verbose)
+    if path.is_dir():
+        return scan_directory(path, rules, allow, max_bytes=max_bytes, verbose=verbose)
+    raise LeakwrightError(f"path does not exist: {path}")
+
+
+def scan_directory(
+    root: Path,
+    rules: list[Rule],
+    allow: Allowlist,
+    *,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    verbose: bool = False,
+) -> ScanResult:
+    root = root.resolve()
+    files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(
+            name for name in dirnames if name not in SKIP_DIRS
+        )
+        for name in sorted(filenames):
+            files.append(Path(dirpath) / name)
+    return _scan_files(files, root, rules, allow, max_bytes=max_bytes, verbose=verbose)
+
+
+def scan_staged(repo: Path, rules: list[Rule], allow: Allowlist) -> ScanResult:
+    repo = git_root(repo)
+    return _scan_chunks(added_chunks(staged_diff(repo)), rules, allow)
+
+
+def scan_history(repo: Path, rules: list[Rule], allow: Allowlist) -> ScanResult:
+    repo = git_root(repo)
+    result = ScanResult()
+    for commit, diff_text in iter_history_diffs(repo):
+        partial = _scan_chunks(added_chunks(diff_text, commit=commit), rules, allow)
+        result.findings.extend(partial.findings)
+        result.files_scanned += partial.files_scanned
+    for commit, message in iter_commit_messages(repo):
+        result.findings.extend(
+            scan_text(message, rules, path=COMMIT_MESSAGE_PATH, allow=allow, commit=commit)
+        )
+    result.findings = _dedupe_sort(result.findings)
+    return result
+
+
+def scan_text(
+    text: str,
+    rules: list[Rule],
+    *,
+    path: str = "sample.txt",
+    allow: Allowlist | None = None,
+    commit: str | None = None,
+    line_offset: int = 0,
+) -> list[Finding]:
+    allow = allow or Allowlist()
+    if allow.ignores_path(path):
+        return []
+    text = _normalize(text)
+    lowered = text.lower()
+    line_index = text.split("\n")
+    starts = _line_starts(text)
+    active = [
+        rule
+        for rule in rules
+        if not allow.ignores_rule(rule.id, path)
+        and not any(glob_match(path, pattern) for pattern in rule.exclude_paths)
+    ]
+    specific = [rule for rule in active if rule.entropy is None]
+    generic = [rule for rule in active if rule.entropy is not None]
+    findings: list[Finding] = []
+    spans: list[tuple[int, int]] = []
+    for rule in specific:
+        _collect(rule, text, lowered, line_index, starts, path, allow, commit, line_offset, findings, spans, gated=False)
+    for rule in generic:
+        _collect(rule, text, lowered, line_index, starts, path, allow, commit, line_offset, findings, spans, gated=True)
+    return findings
+
+
+def _scan_files(
+    files: list[Path],
+    root: Path,
+    rules: list[Rule],
+    allow: Allowlist,
+    *,
+    max_bytes: int,
+    verbose: bool,
+) -> ScanResult:
+    result = ScanResult()
+    root = root.resolve()
+    for file_path in files:
+        rel = _relative(file_path, root)
+        if allow.ignores_path(rel):
+            if verbose:
+                result.skipped.append(f"allowlist: {rel}")
+            continue
+        try:
+            if file_path.is_symlink() or not file_path.is_file():
+                continue
+            size = file_path.stat().st_size
+        except OSError as exc:
+            result.errors.append(f"unreadable: {rel}: {exc.strerror or exc}")
+            continue
+        if file_path.suffix.lower() in BINARY_SUFFIXES:
+            if verbose:
+                result.skipped.append(f"binary: {rel}")
+            continue
+        if size > max_bytes:
+            result.warnings.append(f"not scanned, larger than {max_bytes} bytes: {rel}")
+            continue
+        try:
+            data = file_path.read_bytes()
+        except OSError as exc:
+            result.errors.append(f"unreadable: {rel}: {exc.strerror or exc}")
+            continue
+        text = _decode_utf16(data)
+        if text is None and b"\x00" in data[:8192]:
+            if verbose:
+                result.skipped.append(f"binary: {rel}")
+            continue
+        if text is None:
+            text = data.decode("utf-8", errors="replace")
+        result.files_scanned += 1
+        result.findings.extend(scan_text(text, rules, path=rel, allow=allow))
+        if len(result.findings) > MAX_FINDINGS_PER_FILE * max(1, result.files_scanned):
+            result.errors.append(f"truncated findings while scanning {rel}")
+    result.findings = _dedupe_sort(result.findings)
+    return result
+
+
+def _scan_chunks(chunks: list, rules: list[Rule], allow: Allowlist) -> ScanResult:
+    result = ScanResult()
+    seen_paths: set[tuple[str, str | None]] = set()
+    for chunk in chunks:
+        if allow.ignores_path(chunk.path):
+            continue
+        key = (chunk.path, chunk.commit)
+        if key not in seen_paths:
+            seen_paths.add(key)
+            result.files_scanned += 1
+        result.findings.extend(
+            scan_text(
+                chunk.text,
+                rules,
+                path=chunk.path,
+                allow=allow,
+                commit=chunk.commit,
+                line_offset=max(chunk.start_line - 1, 0),
+            )
+        )
+    result.findings = _dedupe_sort(result.findings)
+    return result
+
+
+def _collect(
+    rule: Rule,
+    text: str,
+    lowered: str,
+    line_index: list[str],
+    starts: list[int],
+    path: str,
+    allow: Allowlist,
+    commit: str | None,
+    line_offset: int,
+    findings: list[Finding],
+    spans: list[tuple[int, int]],
+    *,
+    gated: bool,
+) -> None:
+    if rule.keywords and not any(word.lower() in lowered for word in rule.keywords):
+        return
+    regex = rule.regex
+    assert hasattr(regex, "finditer")
+    for match in regex.finditer(text):
+        if len(findings) >= MAX_FINDINGS_PER_FILE:
+            return
+        start, end = _span(match, rule.secret_group)
+        if start < 0 or end <= start:
+            continue
+        if gated and any(start < existing_end and existing_start < end for existing_start, existing_end in spans):
+            continue
+        secret = text[start:end]
+        line, column = _offset_to_pos(starts, start)
+        end_line, end_column = _offset_to_pos(starts, end)
+        spanned = line_index[line - 1 : end_line] if line_index else []
+        if allow.inline_allows(spanned, rule.id) or allow.ignores_secret(secret, spanned):
+            continue
+        if rule.skip_placeholders and is_url_placeholder(secret):
+            continue
+        if gated and rule.entropy is not None:
+            if is_placeholder(secret) or (rule.mixed and not is_mixed(secret)):
+                continue
+            if not is_random_enough(secret, rule.entropy):
+                continue
+        findings.append(
+            Finding(
+                rule_id=rule.id,
+                description=rule.description,
+                severity=rule.severity,
+                path=path,
+                line=line + line_offset,
+                column=column,
+                end_line=end_line + line_offset,
+                end_column=end_column,
+                secret=secret,
+                commit=commit,
+            )
+        )
+        spans.append((start, end))
+
+
+def _span(match: object, group: int) -> tuple[int, int]:
+    if group <= 0:
+        return match.span(0)  # type: ignore[attr-defined]
+    try:
+        start, end = match.span(group)  # type: ignore[attr-defined]
+    except IndexError:
+        return match.span(0)  # type: ignore[attr-defined]
+    if start < 0 or end < 0:
+        # The chosen group did not take part: use the first group that did.
+        for index in range(1, match.re.groups + 1):  # type: ignore[attr-defined]
+            if match.start(index) >= 0:  # type: ignore[attr-defined]
+                return match.span(index)  # type: ignore[attr-defined]
+        return match.span(0)  # type: ignore[attr-defined]
+    return start, end
+
+
+def _decode_utf16(data: bytes) -> str | None:
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    return None
+
+
+def _normalize(text: str) -> str:
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _line_starts(text: str) -> list[int]:
+    starts = [0]
+    index = text.find("\n")
+    while index >= 0:
+        starts.append(index + 1)
+        index = text.find("\n", index + 1)
+    return starts
+
+
+def _offset_to_pos(starts: list[int], offset: int) -> tuple[int, int]:
+    line = bisect.bisect_right(starts, offset)
+    if line < 1:
+        line = 1
+    start = starts[line - 1]
+    return line, offset - start + 1
+
+
+def _relative(path: Path, root: Path) -> str:
+    try:
+        rel = path.resolve().relative_to(root.resolve())
+    except ValueError:
+        rel = path
+    text = rel.as_posix()
+    return text if text != "." else path.name
+
+
+def _dedupe_sort(findings: list[Finding]) -> list[Finding]:
+    unique: dict[tuple, Finding] = {}
+    for finding in findings:
+        unique.setdefault(finding.identity(), finding)
+    return sorted(unique.values(), key=lambda item: item.identity())
