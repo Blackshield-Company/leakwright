@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.0 - unreleased
+## 1.1.0 - 2026-12-27
 
 - New rules: OpenAI, Anthropic, Google, GitLab, npm, PyPI, Hugging Face, SendGrid, Azure storage, Telegram, Slack and Discord webhooks, Stripe webhook secrets, passwords in URLs, and `Authorization` headers.
 - Unquoted secrets in `.env`, YAML and other config files are found, and so are quoted passwords from 8 characters.
