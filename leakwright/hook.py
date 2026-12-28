@@ -37,9 +37,16 @@ HOOK_FILE = "#!/bin/sh\n" + HOOK_BLOCK + "exit 0\n"
 def install_hook(repo: Path, *, force: bool = False) -> tuple[str, Path]:
     if not repo.exists() or not repo.is_dir():
         raise LeakwrightError(f"path does not exist: {repo}")
-    hooks = hooks_directory(repo)
-    hooks.mkdir(parents=True, exist_ok=True)
-    hook = hooks / "pre-commit"
+    try:
+        hooks = hooks_directory(repo)
+        hooks.mkdir(parents=True, exist_ok=True)
+        hook = hooks / "pre-commit"
+        return _install(hook, force=force)
+    except OSError as exc:
+        raise LeakwrightError(f"cannot install pre-commit hook in {repo}: {exc.strerror or exc}") from exc
+
+
+def _install(hook: Path, *, force: bool) -> tuple[str, Path]:
     if hook.exists() and hook.is_dir():
         raise LeakwrightError(f"pre-commit hook path is a directory: {hook}")
     if hook.is_file() and not force:

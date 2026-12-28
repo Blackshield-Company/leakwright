@@ -1,10 +1,14 @@
+import os
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from leakwright.allowlist import Allowlist, parse_allowlist
+from leakwright.cli import main
 from leakwright.rules import configure_rules, load_default_rules
-from leakwright.scanner import scan_directory, scan_text
+from leakwright.scanner import scan_directory, scan_target, scan_text
 from tests.support import (
     ROOT,
     all_secrets,
@@ -89,6 +93,77 @@ class ScannerTests(unittest.TestCase):
         result = scan_directory(ROOT, load_default_rules(), Allowlist())
         self.assertEqual(result.findings, [], msg=repr(result.findings))
         self.assertEqual(result.errors, [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlink semantics")
+    def test_explicit_symlink_scanned_while_directory_walk_skips_links(self) -> None:
+        secret = aws_access_key_id()
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside = base / "outside"
+            outside.mkdir()
+            real = outside / "real.txt"
+            real.write_text(secret + "\n", encoding="utf-8")
+            scan_root = base / "scan"
+            scan_root.mkdir()
+            link = scan_root / "link.txt"
+            link.symlink_to(real)
+            broken = scan_root / "broken.txt"
+            broken.symlink_to(outside / "missing.txt")
+
+            walked = scan_directory(scan_root, load_default_rules(), Allowlist())
+            self.assertEqual(walked.findings, [])
+            self.assertEqual(walked.errors, [])
+            self.assertEqual(walked.files_scanned, 0)
+
+            explicit = scan_target(link, load_default_rules(), Allowlist())
+            self.assertEqual(explicit.files_scanned, 1)
+            self.assertEqual([f.path for f in explicit.findings], ["link.txt"])
+            self.assertEqual(explicit.findings[0].rule_id, "aws-access-key-id")
+
+            out, err = StringIO(), StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = main(["scan", str(link), "-f", "json"])
+            self.assertEqual(code, 1, err.getvalue())
+            self.assertNotIn(secret, out.getvalue())
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs POSIX permissions")
+    def test_unreadable_subdirectories_and_root_record_errors(self) -> None:
+        secret = aws_access_key_id()
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            locked = root / "locked_sub"
+            locked.mkdir()
+            (locked / "secret.txt").write_text(secret + "\n", encoding="utf-8")
+            locked.chmod(0o000)
+            try:
+                result = scan_directory(root, load_default_rules(), Allowlist())
+                self.assertTrue(any("locked_sub" in e for e in result.errors), result.errors)
+                self.assertEqual(result.findings, [])
+                out, err = StringIO(), StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = main(["scan", str(root), "--quiet"])
+                self.assertEqual(code, 2)
+                self.assertIn("unreadable", err.getvalue())
+            finally:
+                locked.chmod(0o755)
+
+            locked_root = root / "locked_root"
+            locked_root.mkdir()
+            locked_root.chmod(0o000)
+            try:
+                result = scan_directory(locked_root, load_default_rules(), Allowlist())
+                self.assertTrue(result.errors)
+            finally:
+                locked_root.chmod(0o755)
+
+    def test_utf32_files_with_bom_scanned(self) -> None:
+        token = github_token()
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "le.txt").write_bytes(b"\xff\xfe\x00\x00" + token.encode("utf-32-le"))
+            (root / "be.txt").write_bytes(b"\x00\x00\xfe\xff" + token.encode("utf-32-be"))
+            result = scan_directory(root, load_default_rules(), Allowlist())
+        self.assertEqual({f.path for f in result.findings}, {"le.txt", "be.txt"})
 
 
 if __name__ == "__main__":

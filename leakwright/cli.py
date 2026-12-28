@@ -18,6 +18,8 @@ from leakwright.scanner import DEFAULT_MAX_BYTES, scan_target
 def main(argv: list[str] | None = None) -> int:
     try:
         return _main(argv)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 1
     except BrokenPipeError:
         try:
             sys.stdout.close()
@@ -55,7 +57,7 @@ def _scan(args: argparse.Namespace) -> int:
     if args.staged and args.history:
         raise LeakwrightError("--staged and --history are mutually exclusive")
     if args.entropy_threshold is not None and (
-        math.isnan(args.entropy_threshold) or args.entropy_threshold < 0
+        not math.isfinite(args.entropy_threshold) or args.entropy_threshold < 0
     ):
         raise LeakwrightError("entropy threshold must be a non-negative number")
     if args.max_bytes < 1:
@@ -99,7 +101,10 @@ def _scan(args: argparse.Namespace) -> int:
         destination = Path(args.output)
         if destination.parent and str(destination.parent) not in {"", "."} and not destination.parent.exists():
             raise LeakwrightError(f"output directory does not exist: {destination.parent}")
-        destination.write_text(report, encoding="utf-8", newline="\n")
+        try:
+            destination.write_text(report, encoding="utf-8", newline="\n")
+        except OSError as exc:
+            raise LeakwrightError(f"cannot write report: {destination}: {exc.strerror or exc}") from exc
     if not args.quiet and not args.output:
         sys.stdout.write(report)
     if args.format != "text" or args.output:

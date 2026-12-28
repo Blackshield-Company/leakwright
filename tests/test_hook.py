@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from leakwright.cli import main
 from leakwright.errors import LeakwrightError
 from leakwright.hook import HOOK_BLOCK, install_hook
 from tests.support import ROOT, aws_access_key_id, git
@@ -100,6 +101,66 @@ class HookTests(unittest.TestCase):
             )
         self.assertEqual(passed.returncode, 0)
         self.assertIn(sys.executable[:1], sys.executable)
+
+    def test_install_hook_error_cases_via_cli(self) -> None:
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        def run_cli(argv: list[str]) -> tuple[int, str]:
+            err = StringIO()
+            with redirect_stderr(err):
+                code = main(argv)
+            return code, err.getvalue()
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            not_repo = base / "plain"
+            not_repo.mkdir()
+            code, err = run_cli(["install-hook", str(not_repo)])
+            self.assertEqual(code, 2)
+            self.assertIn("not a git repository", err)
+            code, err = run_cli(["install-hook", str(base / "missing")])
+            self.assertEqual(code, 2)
+            self.assertIn("does not exist", err)
+
+            repo = base / "repo"
+            repo.mkdir()
+            git(repo, "init", "-b", "main")
+            hooks = repo / ".git" / "hooks"
+            hooks.mkdir(exist_ok=True)
+            (hooks / "pre-commit").mkdir()
+            code, err = run_cli(["install-hook", str(repo)])
+            self.assertEqual(code, 2)
+            self.assertIn("is a directory", err)
+            (hooks / "pre-commit").rmdir()
+
+            (hooks / "pre-commit").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            code, err = run_cli(["install-hook", str(repo)])
+            self.assertEqual(code, 2)
+            self.assertIn("not a shell script", err)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs POSIX permissions")
+    def test_install_hook_permission_errors_wrapped(self) -> None:
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git(repo, "init", "-b", "main")
+            hook = repo / ".git" / "hooks" / "pre-commit"
+            hook.parent.mkdir(exist_ok=True)
+            hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            hook.chmod(0o000)
+            try:
+                with self.assertRaisesRegex(LeakwrightError, "cannot install pre-commit hook"):
+                    install_hook(repo)
+                err = StringIO()
+                with redirect_stderr(err):
+                    code = main(["install-hook", str(repo)])
+                self.assertEqual(code, 2)
+                self.assertNotIn("Traceback", err.getvalue())
+            finally:
+                hook.chmod(0o755)
 
 
 if __name__ == "__main__":

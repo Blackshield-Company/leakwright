@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import unittest
@@ -9,7 +10,7 @@ from contextlib import redirect_stderr, redirect_stdout
 
 from leakwright import __version__
 from leakwright.cli import main
-from tests.support import ROOT, aws_access_key_id, git
+from tests.support import ROOT, aws_access_key_id, github_token, git
 
 
 def run_main(argv: list[str]) -> tuple[int, str, str]:
@@ -76,6 +77,30 @@ class CliTests(unittest.TestCase):
         self.assertIn("usage", err.lower())
 
     def test_module_entrypoint(self) -> None:
+        for args_list in (["--help"], ["--version"], ["scan", "--help"]):
+            code, _, _ = run_main(list(args_list))
+            self.assertEqual(code, 0, args_list)
+        code, _, _ = run_main(["unknown-cmd"])
+        self.assertEqual(code, 2)
+        for extra in (["--help"], ["version"]):
+            proc = subprocess.run(
+                [sys.executable, "-m", "leakwright", *extra],
+                cwd=ROOT,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = subprocess.run(
+            [sys.executable, "-m", "leakwright", "scan", ".", "--entropy-threshold=-inf"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("entropy threshold", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
         proc = subprocess.run(
             [sys.executable, "-m", "leakwright", "version"],
             cwd=ROOT,
@@ -98,6 +123,136 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 1, err)
         self.assertIn("commit=", out)
         self.assertNotIn(secret, out)
+
+    def test_output_write_errors_exit_2_without_traceback(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "clean.txt").write_text("clean\n", encoding="utf-8")
+            out_dir = root / "adir"
+            out_dir.mkdir()
+            file_parent = root / "plainfile"
+            file_parent.write_text("x", encoding="utf-8")
+
+            for dest, expected in (
+                (str(out_dir), "cannot write report"),
+                (str(root / "missing-parent" / "r.json"), "output directory does not exist"),
+                (str(file_parent / "r.json"), "cannot write report"),
+            ):
+                with self.subTest(dest=dest):
+                    code, out, err = run_main(["scan", str(root), "-o", dest])
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out, "")
+                    self.assertIn(expected, err)
+                    self.assertNotIn("Traceback", err)
+
+    def test_invalid_numeric_flags_and_missing_option_files_exit_2(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.txt").write_text("clean\n", encoding="utf-8")
+            for value in ("inf", "-inf", "nan", "-1"):
+                code, _, err = run_main(["scan", str(root), f"--entropy-threshold={value}"])
+                self.assertEqual(code, 2, value)
+                self.assertIn("entropy threshold", err)
+            code, _, _ = run_main(["scan", str(root), "--entropy-threshold", "-inf"])
+            self.assertEqual(code, 2)
+            for value in ("0", "-5"):
+                code, _, err = run_main(["scan", str(root), "--max-bytes", value])
+                self.assertEqual(code, 2)
+                self.assertIn("max-bytes", err)
+            code, _, err = run_main(["scan", str(root), "--rules", str(root / "no.json")])
+            self.assertEqual(code, 2)
+            self.assertIn("rules file not found", err)
+            code, _, err = run_main(["scan", str(root), "--allowlist", str(root / "no.ignore")])
+            self.assertEqual(code, 2)
+            self.assertIn("allowlist not found", err)
+            code, _, err = run_main(["scan", str(root / "a.txt"), "--staged"])
+            self.assertEqual(code, 2)
+            self.assertIn("require a directory", err)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs POSIX permissions")
+    def test_unreadable_files_and_exit_codes(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            locked = root / "locked.txt"
+            locked.write_text("clean\n", encoding="utf-8")
+            locked.chmod(0o000)
+            try:
+                code, _, err = run_main(["scan", str(root)])
+                self.assertEqual(code, 2)
+                self.assertIn("unreadable: locked.txt", err)
+                (root / "leak.txt").write_text(aws_access_key_id() + "\n", encoding="utf-8")
+                code, out, err = run_main(["scan", str(root)])
+                self.assertEqual(code, 1)
+                self.assertIn("unreadable: locked.txt", err)
+                self.assertIn("aws-access-key-id", out)
+            finally:
+                locked.chmod(0o644)
+
+    @unittest.skipIf(os.name == "nt", "POSIX byte filenames")
+    def test_non_utf8_filename_all_formats_and_files(self) -> None:
+        secret = aws_access_key_id()
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw_path = os.fsencode(root) + b"/bad\xffname.txt"
+            with open(raw_path, "wb") as handle:
+                handle.write((secret + "\n").encode("ascii"))
+
+            for fmt in ("text", "json", "sarif"):
+                code, out, err = run_main(["scan", str(root), "-f", fmt])
+                self.assertEqual(code, 1, err)
+                self.assertNotIn(secret, out)
+                out.encode("utf-8")
+                dest = root / f"report.{fmt}"
+                code, stdout, err = run_main(["scan", str(root), "-f", fmt, "-o", str(dest)])
+                self.assertEqual(code, 1, err)
+                self.assertEqual(stdout, "")
+                saved = dest.read_text(encoding="utf-8")
+                self.assertNotIn(secret, saved)
+                if fmt != "text":
+                    payload = json.loads(saved)
+                    self.assertIn("runs" if fmt == "sarif" else "findings", payload)
+
+            code, _, err = run_main(["scan", str(root), "--quiet"])
+            self.assertEqual(code, 1, err)
+
+            proc = subprocess.run(
+                [sys.executable, "-m", "leakwright", "scan", str(root), "-f", "sarif"],
+                cwd=ROOT,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            json.loads(proc.stdout.decode("utf-8"))
+            self.assertIn("1 finding", proc.stderr.decode("utf-8"))
+
+    def test_sarif_metadata_and_uri_encoding(self) -> None:
+        from leakwright.report import render, summary_line
+        from leakwright.rules import load_default_rules
+        from leakwright.scanner import scan_text
+
+        secret = github_token()
+        rules = load_default_rules()
+        path = "dir with space/üñî.txt"
+        findings = scan_text("line\n" + secret + "\n", rules, path=path)
+        self.assertTrue(findings)
+        self.assertEqual(render(findings, "sarif", rules), render(findings, "sarif", rules))
+        sarif = json.loads(render(findings, "sarif", rules))
+        results = sarif["runs"][0]["results"]
+        self.assertEqual(len(results), 1)
+        result = results[0]
+        rules_meta = sarif["runs"][0]["tool"]["driver"]["rules"]
+        self.assertEqual(rules_meta[result["ruleIndex"]]["id"], result["ruleId"])
+        loc = result["locations"][0]["physicalLocation"]
+        self.assertEqual(loc["artifactLocation"]["uri"], "dir%20with%20space/%C3%BC%C3%B1%C3%AE.txt")
+        self.assertEqual(loc["region"]["startLine"], 2)
+        self.assertGreater(loc["region"]["endColumn"], loc["region"]["startColumn"])
+        self.assertEqual(len(result["partialFingerprints"]["primaryLocationLineHash"]), 64)
+        self.assertNotIn(secret, json.dumps(sarif))
+        with self.assertRaises(ValueError):
+            render(findings, "yaml", rules)
+        self.assertEqual(summary_line(0), "leakwright: no findings")
+        self.assertEqual(summary_line(1), "leakwright: 1 finding")
+        self.assertEqual(summary_line(5), "leakwright: 5 findings")
 
 
 if __name__ == "__main__":

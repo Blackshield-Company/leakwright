@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import bisect
 import os
+import re
 from pathlib import Path
 
 from leakwright.allowlist import Allowlist, glob_match
@@ -12,6 +13,7 @@ from leakwright.values import is_mixed, is_placeholder, is_random_enough, is_url
 
 DEFAULT_MAX_BYTES = 10_485_760
 COMMIT_MESSAGE_PATH = "COMMIT_MESSAGE"
+_SURROGATES_RE = re.compile(r"[\ud800-\udfff]")
 MAX_FINDINGS_PER_FILE = 5000
 SKIP_DIRS = {
     ".git",
@@ -102,13 +104,24 @@ def scan_directory(
 ) -> ScanResult:
     root = root.resolve()
     files: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    walk_errors: list[str] = []
+
+    def _on_walk_error(exc: OSError) -> None:
+        rel = _relative(Path(exc.filename), root) if exc.filename else root.name
+        walk_errors.append(f"unreadable: {rel}: {exc.strerror or exc}")
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_on_walk_error, followlinks=False):
         dirnames[:] = sorted(
             name for name in dirnames if name not in SKIP_DIRS
         )
+        base = Path(dirpath)
         for name in sorted(filenames):
-            files.append(Path(dirpath) / name)
-    return _scan_files(files, root, rules, allow, max_bytes=max_bytes, verbose=verbose)
+            candidate = base / name
+            if not candidate.is_symlink():
+                files.append(candidate)
+    result = _scan_files(files, root, rules, allow, max_bytes=max_bytes, verbose=verbose)
+    result.errors.extend(walk_errors)
+    return result
 
 
 def scan_staged(repo: Path, rules: list[Rule], allow: Allowlist) -> ScanResult:
@@ -182,7 +195,7 @@ def _scan_files(
                 result.skipped.append(f"allowlist: {rel}")
             continue
         try:
-            if file_path.is_symlink() or not file_path.is_file():
+            if not file_path.is_file():
                 continue
             size = file_path.stat().st_size
         except OSError as exc:
@@ -313,6 +326,8 @@ def _span(match: object, group: int) -> tuple[int, int]:
 
 
 def _decode_utf16(data: bytes) -> str | None:
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return data.decode("utf-32", errors="replace")
     if data.startswith((b"\xff\xfe", b"\xfe\xff")):
         return data.decode("utf-16", errors="replace")
     return None
@@ -343,11 +358,11 @@ def _offset_to_pos(starts: list[int], offset: int) -> tuple[int, int]:
 
 def _relative(path: Path, root: Path) -> str:
     try:
-        rel = path.resolve().relative_to(root.resolve())
+        text = Path(os.path.relpath(path, root)).as_posix()
     except ValueError:
-        rel = path
-    text = rel.as_posix()
-    return text if text != "." else path.name
+        text = path.name
+    text = _SURROGATES_RE.sub("\ufffd", text)
+    return text if text != "." else _SURROGATES_RE.sub("\ufffd", path.name)
 
 
 def _dedupe_sort(findings: list[Finding]) -> list[Finding]:

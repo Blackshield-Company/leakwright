@@ -1,6 +1,7 @@
 import json
 import unittest
 
+from leakwright.models import Finding
 from leakwright.report import render
 from leakwright.rules import load_default_rules
 from leakwright.scanner import scan_text
@@ -32,6 +33,27 @@ class ReportTests(unittest.TestCase):
         rendered = render(findings, "text", load_default_rules())
         self.assertNotIn("KEYDATA", rendered)
         self.assertIn("private-key", rendered)
+
+    def test_render_surrogate_paths_are_utf8_encodable(self) -> None:
+        finding = Finding(
+            rule_id="aws-access-key-id",
+            description="desc\ud800here",
+            severity="high",
+            path="bad\udcffname.txt",
+            line=1,
+            column=1,
+            end_line=1,
+            end_column=21,
+            secret=aws_access_key_id(),
+            commit="abc123",
+        )
+        rules = load_default_rules()
+        for fmt in ("text", "json", "sarif"):
+            output = render([finding], fmt, rules)
+            output.encode("utf-8")
+            self.assertNotIn(aws_access_key_id(), output)
+            if fmt != "text":
+                json.loads(output)
 
 
 if __name__ == "__main__":

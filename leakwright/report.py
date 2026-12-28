@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from urllib.parse import quote
 
 from leakwright import __version__
@@ -27,10 +28,13 @@ def summary_line(count: int) -> str:
     return f"leakwright: {count} findings"
 
 
+_SURROGATES_RE = re.compile(r"[\ud800-\udfff]")
+
+
 def render_text(findings: list[Finding]) -> str:
     lines = [_format_finding(finding) for finding in findings]
     lines.append(summary_line(len(findings)))
-    return "\n".join(lines) + "\n"
+    return _clean_str("\n".join(lines) + "\n")
 
 
 def render_json(findings: list[Finding]) -> str:
@@ -40,7 +44,7 @@ def render_json(findings: list[Finding]) -> str:
         "count": len(findings),
         "findings": [_finding_json(finding) for finding in findings],
     }
-    return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    return _clean_str(json.dumps(payload, indent=2, ensure_ascii=False)) + "\n"
 
 
 def render_sarif(findings: list[Finding], rules: list[Rule]) -> str:
@@ -58,7 +62,7 @@ def render_sarif(findings: list[Finding], rules: list[Rule]) -> str:
                 {
                     "physicalLocation": {
                         "artifactLocation": {
-                            "uri": quote(finding.path, safe="/"),
+                            "uri": quote(_clean_str(finding.path), safe="/"),
                         },
                         "region": {
                             "startLine": finding.line,
@@ -98,7 +102,11 @@ def render_sarif(findings: list[Finding], rules: list[Rule]) -> str:
             }
         ],
     }
-    return json.dumps(document, indent=2, ensure_ascii=False) + "\n"
+    return _clean_str(json.dumps(document, indent=2, ensure_ascii=False)) + "\n"
+
+
+def _clean_str(text: str) -> str:
+    return _SURROGATES_RE.sub("\ufffd", text)
 
 
 def _format_finding(finding: Finding) -> str:
@@ -161,4 +169,4 @@ def _fingerprint(finding: Finding, redacted: str) -> str:
             finding.commit or "",
         ]
     )
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return hashlib.sha256(_clean_str(raw).encode("utf-8")).hexdigest()
