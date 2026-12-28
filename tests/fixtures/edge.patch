@@ -1,0 +1,29 @@
+diff --git a/endspace.txt  b/endspace.txt 
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/endspace.txt 	
+@@ -0,0 +1,2 @@
++line one
++__SECRET__
+diff --git "a/bell\afile.txt" "b/bell\afile.txt"
+new file mode 100644
+--- /dev/null
++++ "b/bell\afile.txt"
+@@ -0,0 +1 @@
++__SECRET__
+diff --git "a/back\\slash.txt" "b/back\\slash.txt"
+new file mode 100644
+--- /dev/null
++++ "b/back\\slash.txt"
+@@ -0,0 +1 @@
++__SECRET__
+diff --git a/picture.png b/picture.png
+new file mode 100644
+Binary files /dev/null and b/picture.png differ
+diff --git a/rawbin b/rawbin
+new file mode 100644
+GIT binary patch
+literal 10
+zcmV0
++__SECRET__

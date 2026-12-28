@@ -11,6 +11,7 @@ from leakwright.errors import LeakwrightError
 
 _HASH_RE = re.compile(r"[0-9a-fA-F]{7,64}")
 _HUNK_RE = re.compile(r"\+(\d+)(?:,(\d+))?")
+_C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13}
 # Fixed prefixes, so a user's diff.noprefix setting cannot change the paths.
 _PREFIXES = ["--src-prefix=a/", "--dst-prefix=b/"]
 
@@ -25,18 +26,18 @@ class AddedChunk:
 
 def git_root(path: Path) -> Path:
     _ensure_git()
-    proc = _run(["git", "-C", str(path), "rev-parse", "--show-toplevel"])
-    if proc.returncode != 0:
+    proc = _run_bytes(["git", "-C", str(path), "rev-parse", "--show-toplevel"])
+    if proc.returncode != 0 or not proc.stdout.strip():
         raise LeakwrightError(f"not a git repository: {path}")
-    return Path(proc.stdout.strip())
+    return Path(os.fsdecode(proc.stdout.strip()))
 
 
 def hooks_directory(repo: Path) -> Path:
     _ensure_git()
-    proc = _run(["git", "rev-parse", "--git-path", "hooks"], cwd=repo)
-    if proc.returncode != 0:
+    proc = _run_bytes(["git", "rev-parse", "--git-path", "hooks"], cwd=repo)
+    if proc.returncode != 0 or not proc.stdout.strip():
         raise LeakwrightError(f"not a git repository: {repo}")
-    raw = Path(proc.stdout.strip())
+    raw = Path(os.fsdecode(proc.stdout.strip()))
     if not raw.is_absolute():
         raw = (repo.resolve() / raw).resolve()
     return raw
@@ -107,13 +108,16 @@ def _history_lines(repo: Path):
         *_PREFIXES,
         "--pretty=tformat:COMMIT %H",
     ]
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(repo),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=_git_env(),
-    )
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(repo),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=_git_env(),
+        )
+    except OSError as exc:
+        raise LeakwrightError(f"cannot run git: {exc.strerror or exc}") from exc
     stderr_parts: list[bytes] = []
 
     def _drain() -> None:
@@ -208,16 +212,18 @@ def added_chunks(diff_text: str, commit: str | None = None) -> list[AddedChunk]:
 
 
 def _parse_git_path(spec: str) -> str | None:
-    spec = spec.strip()
-    if "\t" in spec:
-        spec = spec.split("\t", 1)[0].strip()
-    if spec == "/dev/null":
-        return None
     if len(spec) >= 2 and spec[0] == '"' and spec[-1] == '"':
         spec = _git_unquote(spec)
+    elif "\t" in spec:
+        # Git appends a tab after unquoted paths that contain spaces; keep the path's own spaces.
+        spec = spec.split("\t", 1)[0]
+    if spec == "/dev/null":
+        return None
     if spec.startswith("a/") or spec.startswith("b/"):
         spec = spec[2:]
-    return spec.replace("\\", "/")
+    if os.name == "nt":
+        spec = spec.replace("\\", "/")
+    return spec
 
 
 def _git_unquote(spec: str) -> str:
@@ -231,11 +237,8 @@ def _git_unquote(spec: str) -> str:
             index += 1
             continue
         nxt = body[index + 1]
-        if nxt == "n":
-            out.append(10)
-            index += 2
-        elif nxt == "t":
-            out.append(9)
+        if nxt in _C_ESCAPES:
+            out.append(_C_ESCAPES[nxt])
             index += 2
         elif nxt == "\\":
             out.append(92)
@@ -247,7 +250,7 @@ def _git_unquote(spec: str) -> str:
             end = index + 1
             while end < len(body) and end < index + 4 and body[end] in "01234567":
                 end += 1
-            out.append(int(body[index + 1 : end], 8))
+            out.append(int(body[index + 1 : end], 8) & 0xFF)
             index = end
         else:
             out.extend(nxt.encode("utf-8"))
@@ -278,13 +281,7 @@ def _git_env() -> dict[str, str]:
 
 
 def _run(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(
-        cmd,
-        cwd=str(cwd) if cwd is not None else None,
-        capture_output=True,
-        env=_git_env(),
-        check=False,
-    )
+    proc = _run_bytes(cmd, cwd=cwd)
     return subprocess.CompletedProcess(
         proc.args,
         proc.returncode,
@@ -293,8 +290,25 @@ def _run(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess
     )
 
 
+def _run_bytes(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd is not None else None,
+            capture_output=True,
+            env=_git_env(),
+            check=False,
+        )
+    except OSError as exc:
+        raise LeakwrightError(f"cannot run git: {exc.strerror or exc}") from exc
+
+
 def _ensure_git() -> None:
-    if _run(["git", "--version"]).returncode != 0:
+    try:
+        proc = _run_bytes(["git", "--version"])
+    except LeakwrightError as exc:
+        raise LeakwrightError("git is not installed or not on PATH") from exc
+    if proc.returncode != 0:
         raise LeakwrightError("git is not installed or not on PATH")
 
 
