@@ -1,0 +1,11 @@
+﻿{
+  "rules": [
+    {
+      "id": "fixture-marker-token",
+      "description": "Fixture marker token",
+      "regex": "MRK_(?:PROD|DEV)_[A-Za-z0-9]{16}",
+      "severity": "high",
+      "exclude_paths": [".env"]
+    }
+  ]
+}

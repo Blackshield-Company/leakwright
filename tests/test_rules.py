@@ -1,8 +1,13 @@
+import json
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from leakwright.allowlist import Allowlist
-from leakwright.rules import load_default_rules
+from leakwright.errors import LeakwrightError
+from leakwright.rules import load_default_rules, load_rules
 from leakwright.scanner import scan_text
+from tests.support import ROOT
 from tests.support import (
     aws_access_key_id,
     aws_secret_access_key,
@@ -98,6 +103,54 @@ class RuleMatchTests(unittest.TestCase):
 
     def test_short_jwt_is_ignored(self) -> None:
         self.assertNotIn("jwt", self._ids("ey" + "J.short.sig"))
+
+    def test_bom_rules_fixture_and_dotfile_exclude_paths(self) -> None:
+        fixture = ROOT / "tests" / "fixtures" / "custom_rules.json"
+        self.assertEqual(fixture.read_bytes()[:3], b"\xef\xbb\xbf")
+        rules = load_rules(fixture)
+        token = "MRK_" + "PROD_" + "A1" * 8
+        found = scan_text("value = " + token, rules, path="app.txt")
+        self.assertEqual([f.rule_id for f in found], ["fixture-marker-token"])
+        self.assertEqual(scan_text("value = " + token, rules, path=".env"), [])
+        self.assertEqual(len(scan_text("value = " + token, rules, path="env")), 1)
+        self.assertEqual(scan_text("value = MRK_" + "(?:PROD", rules, path="app.txt"), [])
+
+    def test_non_utf8_rules_file_raises_leakwright_error(self) -> None:
+        with TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "rules.json"
+            bad.write_bytes(b'{"rules": "\xff"}')
+            with self.assertRaisesRegex(LeakwrightError, "cannot read rules file"):
+                load_rules(bad)
+
+    def test_invalid_rule_definitions_rejected(self) -> None:
+        base = {"id": "r1", "description": "Test", "regex": "x{20}", "severity": "high"}
+        bad_payloads = [
+            [dict(base, entropy=float("nan"))],
+            [dict(base, entropy=float("inf"))],
+            [dict(base, entropy=float("-inf"))],
+            [dict(base, entropy=-0.5)],
+            [dict(base, secret_group=-1)],
+            [dict(base, secret_group=True)],
+            [dict(base, mixed="yes")],
+            [dict(base, keywords="x")],
+            [dict(base, exclude_paths=[1])],
+            [dict(base, regex="(")],
+            [dict(base, severity="")],
+            "not-a-dict",
+        ]
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rules.json"
+            for item in bad_payloads:
+                with self.subTest(item=item):
+                    path.write_text(json.dumps({"rules": [item]}), encoding="utf-8")
+                    with self.assertRaises(LeakwrightError):
+                        load_rules(path)
+            path.write_text(json.dumps({"rules": [base, dict(base)]}), encoding="utf-8")
+            with self.assertRaisesRegex(LeakwrightError, "duplicate rule id"):
+                load_rules(path)
+            path.write_text('{"no_rules": []}', encoding="utf-8")
+            with self.assertRaisesRegex(LeakwrightError, "rules array"):
+                load_rules(path)
 
 
 if __name__ == "__main__":

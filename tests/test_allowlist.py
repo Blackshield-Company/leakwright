@@ -1,7 +1,13 @@
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from leakwright.allowlist import Allowlist, glob_match, parse_allowlist
+from leakwright.allowlist import Allowlist, glob_match, load_allowlist, parse_allowlist
+from leakwright.cli import main
 from leakwright.errors import LeakwrightError
+from tests.support import ROOT
 
 
 class AllowlistTests(unittest.TestCase):
@@ -46,6 +52,67 @@ class AllowlistTests(unittest.TestCase):
         with self.assertRaises(LeakwrightError) as caught:
             parse_allowlist("regex:(\n")
         self.assertIn("1", str(caught.exception))
+
+    def test_dotfile_globs_do_not_cross_match_plain_names(self) -> None:
+        self.assertTrue(glob_match(".env", ".env"))
+        self.assertTrue(glob_match("sub/.env", ".env"))
+        self.assertFalse(glob_match(".env", "env"))
+        self.assertFalse(glob_match("env", ".env"))
+        self.assertFalse(glob_match("dir/.env", "env"))
+        self.assertTrue(glob_match(".github/workflows/ci.yml", ".github/**"))
+        self.assertFalse(glob_match(".github/workflows/ci.yml", "github/**"))
+        self.assertFalse(glob_match("github/ci.yml", ".github/**"))
+        self.assertTrue(glob_match("foo/bar.py", "./foo/*.py"))
+        self.assertTrue(glob_match(".env", "./.env"))
+        self.assertTrue(glob_match(".env", "/.env"))
+        self.assertFalse(glob_match("a.txt", ""))
+
+    def test_load_allowlist_fixture_and_crlf_bom(self) -> None:
+        allow = load_allowlist(ROOT / "tests" / "fixtures" / "leakwright.ignore")
+        self.assertTrue(allow.ignores_path(".env"))
+        self.assertFalse(allow.ignores_path("env"))
+        self.assertFalse(allow.ignores_path("nested/env"))
+        self.assertTrue(allow.ignores_path("vendor/lib/a.py"))
+        self.assertTrue(allow.ignores_path("web/app.generated.json"))
+        self.assertTrue(allow.ignores_rule("generic-high-entropy", "src/a.py"))
+        self.assertTrue(allow.ignores_rule("aws-access-key-id", "legacy/a.py"))
+        self.assertFalse(allow.ignores_rule("aws-access-key-id", "src/a.py"))
+        self.assertTrue(allow.ignores_secret("FIXTURE-ALLOWED-9", ["x"]))
+
+        bom_crlf = parse_allowlist(
+            "\ufeffrule:aws-access-key-id\r\nrule:github-token\tpath:legacy/**\r\n",
+        )
+        self.assertTrue(bom_crlf.ignores_rule("aws-access-key-id", "any.py"))
+        self.assertTrue(bom_crlf.ignores_rule("github-token", "legacy/a.py"))
+        self.assertFalse(bom_crlf.ignores_rule("github-token", "src/a.py"))
+
+    def test_inline_allow_trailing_punctuation_without_ids(self) -> None:
+        allow = Allowlist()
+        self.assertTrue(allow.inline_allows(["value  # leakwright:allow."], "github-token"))
+        self.assertTrue(allow.inline_allows(["value  # leakwright:allow,"], "github-token"))
+        self.assertFalse(allow.inline_allows(["value  # leakwright:allowance"], "github-token"))
+        self.assertTrue(allow.inline_allows(["value  # leakwright:allow - comment"], "github-token"))
+
+    def test_parse_allowlist_empty_scoped_rule_rejected(self) -> None:
+        for bad in ("rule:foo path:\n", "rule: path:bar/**\n", "rule:\n", "path:\n", "regex:\n"):
+            with self.subTest(bad=bad), self.assertRaises(LeakwrightError):
+                parse_allowlist(bad)
+
+    def test_non_utf8_allowlist_raises_clean_cli_error(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad = root / "bad.ignore"
+            bad.write_bytes(b"\xff\xfeinvalid\n")
+            with self.assertRaisesRegex(LeakwrightError, "cannot read allowlist"):
+                load_allowlist(bad)
+            (root / "clean.txt").write_text("nothing here\n", encoding="utf-8")
+            err = StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(main(["scan", str(root), "--allowlist", str(bad), "--quiet"]), 2)
+                (root / ".leakwrightignore").write_bytes(b"\xff\xfe")
+                self.assertEqual(main(["scan", str(root), "--quiet"]), 2)
+            self.assertIn("cannot read allowlist", err.getvalue())
+            self.assertNotIn("Traceback", err.getvalue())
 
 
 if __name__ == "__main__":

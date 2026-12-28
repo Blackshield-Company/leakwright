@@ -1,0 +1,9 @@
+# Fixture allowlist: comments and blank lines are ignored.
+
+path:.env
+path:vendor/**
+*.generated.json
+rule:generic-high-entropy
+rule:aws-access-key-id path:legacy/**
+
+regex:^FIXTURE-ALLOWED-

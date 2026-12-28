@@ -7,13 +7,13 @@ from pathlib import Path
 from leakwright.errors import LeakwrightError
 
 INLINE_RE = re.compile(
-    r"leakwright:allow\b(?:[ \t]+([A-Za-z0-9_.-]+(?:[ \t]*,[ \t]*[A-Za-z0-9_.-]+)*))?"
+    r"leakwright:allow\b(?:[ \t]+([A-Za-z0-9][A-Za-z0-9_.-]*(?:[ \t]*,[ \t]*[A-Za-z0-9][A-Za-z0-9_.-]*)*))?"
 )
 
 
 def glob_match(path: str, pattern: str) -> bool:
-    path = path.replace("\\", "/").lstrip("./")
-    pattern = pattern.replace("\\", "/").lstrip("./")
+    path = _strip_prefix(path.replace("\\", "/"))
+    pattern = _strip_prefix(pattern.replace("\\", "/"))
     if not pattern:
         return False
     if pattern.endswith("/"):
@@ -21,6 +21,16 @@ def glob_match(path: str, pattern: str) -> bool:
     if "/" not in pattern:
         pattern = "**/" + pattern
     return _glob_regex(pattern).fullmatch(path) is not None
+
+
+def _strip_prefix(value: str) -> str:
+    while True:
+        if value.startswith("./"):
+            value = value[2:]
+        elif value.startswith("/"):
+            value = value[1:]
+        else:
+            return value
 
 
 def _glob_regex(pattern: str) -> re.Pattern[str]:
@@ -101,10 +111,12 @@ def parse_allowlist(text: str, *, origin: str = ".leakwrightignore") -> Allowlis
             rest = line[5:].strip()
             if not rest:
                 raise LeakwrightError(f"{origin}:{number}: empty rule")
-            if " path:" in rest:
-                rule_id, pattern = rest.split(" path:", 1)
-                rule_id = rule_id.strip()
-                pattern = pattern.strip()
+            if rest.startswith("path:"):
+                raise LeakwrightError(f"{origin}:{number}: rule path requires a rule id and a glob")
+            scoped = re.match(r"^(.*?)\s+path:(.*)$", rest)
+            if scoped:
+                rule_id = scoped.group(1).strip()
+                pattern = scoped.group(2).strip()
                 if not rule_id or not pattern:
                     raise LeakwrightError(f"{origin}:{number}: rule path requires a rule id and a glob")
                 rule_paths.append((rule_id, pattern))
@@ -138,7 +150,7 @@ def parse_allowlist(text: str, *, origin: str = ".leakwrightignore") -> Allowlis
 def load_allowlist(path: Path) -> Allowlist:
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         raise LeakwrightError(f"cannot read allowlist: {path}: {exc}") from exc
     return parse_allowlist(text, origin=str(path))
 

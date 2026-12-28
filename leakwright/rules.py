@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import replace
 from pathlib import Path
@@ -19,8 +20,8 @@ def load_default_rules() -> list[Rule]:
 
 def load_rules(path: Path) -> list[Rule]:
     try:
-        raw = path.read_text(encoding="utf-8")
-    except OSError as exc:
+        raw = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as exc:
         raise LeakwrightError(f"cannot read rules file: {path}: {exc}") from exc
     try:
         data = json.loads(raw)
@@ -80,8 +81,8 @@ def _parse_rule(item: object, index: int, path: Path) -> Rule:
         if isinstance(entropy, bool) or not isinstance(entropy, (int, float)):
             raise LeakwrightError(f"{rule_id}: entropy must be a number")
         entropy = float(entropy)
-        if entropy < 0:
-            raise LeakwrightError(f"{rule_id}: entropy must be non-negative")
+        if not math.isfinite(entropy) or entropy < 0:
+            raise LeakwrightError(f"{rule_id}: entropy must be a finite non-negative number")
     secret_group = item.get("secret_group", 0)
     if isinstance(secret_group, bool) or not isinstance(secret_group, int) or secret_group < 0:
         raise LeakwrightError(f"{rule_id}: secret_group must be a non-negative integer")

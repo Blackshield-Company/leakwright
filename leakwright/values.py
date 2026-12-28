@@ -12,7 +12,7 @@ _PLACEHOLDER_WORDS = re.compile(
     r"(?i)example|change[-_ ]?me|placeholder|dummy|redacted|x{4,}|\*{3,}|\.{3}"
     r"|(?:^|[^a-z])(?:your|insert|replace|enter)[-_ ]"
 )
-_TEMPLATE = re.compile(r"\$\{|\{\{|\$\(|%\(|^\$[A-Za-z_]|^%[A-Za-z_]+%$|^<.*>$")
+_TEMPLATE = re.compile(r"\$\{|\{\{|\{[A-Za-z_][A-Za-z0-9_.[\]]*\}|\$\(|%\(|^\$[A-Za-z_]|^%[A-Za-z_]+%$|^<.*>$")
 _PLAIN_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 _CODE_REFERENCE = re.compile(r"[A-Za-z_][A-Za-z_]*(?:(?:\.|::|->)[A-Za-z_]+)+(?:[(\[].*)?")
 _WORDS = re.compile(r"[A-Za-z]+[.,:;!?]?(?:[-_ /.]+[A-Za-z]+[.,:;!?]?)+")
