@@ -75,6 +75,7 @@ def _install(hook: Path, *, force: bool) -> tuple[str, Path]:
             _make_executable(hook)
             return "updated", hook
         first, _, rest = existing.partition(b"\n")
+        first = first.removesuffix(b"\r")
         if not first.startswith(b"#!"):
             first, rest = b"#!/bin/sh", existing
         elif not _SHELL_RE.search(first.decode("ascii", errors="ignore")):

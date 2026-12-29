@@ -185,6 +185,38 @@ class HookTests(unittest.TestCase):
             self.assertIn(original_tail, data)
             self.assertIn(b"# leakwright-hook\n", data)
 
+    def test_crlf_existing_hook_keeps_valid_shebang(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git(repo, "init", "-b", "main")
+            hook = repo / ".git" / "hooks" / "pre-commit"
+            hook.parent.mkdir(exist_ok=True)
+            cases = (
+                (b"#!/bin/sh\r\n", b"echo tail-line\r\n"),
+                (b"#!/usr/bin/env bash\r\n", b"echo tail-bash\r\n"),
+            )
+            for shebang, tail in cases:
+                with self.subTest(shebang=shebang):
+                    original = shebang + tail
+                    hook.write_bytes(original)
+                    hook.chmod(0o755)
+                    self.assertEqual(install_hook(repo)[0], "updated")
+                    data = hook.read_bytes()
+                    expected_first = shebang.rstrip(b"\r\n") + b"\n"
+                    self.assertTrue(data.startswith(expected_first), data[:40])
+                    self.assertIn(tail, data)
+                    if os.name != "nt":
+                        env = {**os.environ, "PYTHONPATH": str(ROOT)}
+                        proc = subprocess.run(
+                            [str(hook)],
+                            cwd=repo,
+                            env=env,
+                            capture_output=True,
+                            check=False,
+                            timeout=30,
+                        )
+                        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+
     def test_unchanged_requires_complete_executable_block(self) -> None:
         with TemporaryDirectory() as tmp:
             repo = Path(tmp)
