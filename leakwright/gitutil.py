@@ -27,17 +27,19 @@ class AddedChunk:
 def git_root(path: Path) -> Path:
     _ensure_git()
     proc = _run_bytes(["git", "-C", str(path), "rev-parse", "--show-toplevel"])
-    if proc.returncode != 0 or not proc.stdout.strip():
+    raw = proc.stdout.removesuffix(b"\n")
+    if proc.returncode != 0 or not raw:
         raise LeakwrightError(f"not a git repository: {path}")
-    return Path(os.fsdecode(proc.stdout.strip()))
+    return Path(os.fsdecode(raw))
 
 
 def hooks_directory(repo: Path) -> Path:
     _ensure_git()
     proc = _run_bytes(["git", "rev-parse", "--git-path", "hooks"], cwd=repo)
-    if proc.returncode != 0 or not proc.stdout.strip():
+    raw_bytes = proc.stdout.removesuffix(b"\n")
+    if proc.returncode != 0 or not raw_bytes:
         raise LeakwrightError(f"not a git repository: {repo}")
-    raw = Path(os.fsdecode(proc.stdout.strip()))
+    raw = Path(os.fsdecode(raw_bytes))
     if not raw.is_absolute():
         raw = (repo.resolve() / raw).resolve()
     return raw
@@ -277,7 +279,10 @@ def _diff_command() -> list[str]:
 
 def _git_env() -> dict[str, str]:
     # In a partial clone git would otherwise download missing objects.
-    return {**os.environ, "GIT_NO_LAZY_FETCH": "1", "LC_ALL": "C"}
+    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "LC_ALL": "C"}
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
+        env.pop(name, None)
+    return env
 
 
 def _run(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:

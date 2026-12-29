@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
@@ -246,6 +247,67 @@ class GitTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"PATH": str(empty_bin)}):
                 with self.assertRaisesRegex(LeakwrightError, "git is not installed"):
                     scan_staged(repo, load_default_rules(), Allowlist())
+
+    def test_inherited_git_dir_does_not_redirect_staged_scan(self) -> None:
+        secret = aws_access_key_id()
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outer = base / "outer"
+            inner = base / "inner"
+            for repo, body in ((outer, "outer.txt"), (inner, "inner.txt")):
+                repo.mkdir()
+                git(repo, "init", "-b", "main")
+                (repo / body).write_text("clean\n", encoding="utf-8")
+                git(repo, "add", ".")
+                git(repo, "commit", "-m", "base")
+            (inner / "inner.txt").write_text(secret + "\n", encoding="utf-8")
+            git(inner, "add", "inner.txt")
+
+            for extra in (
+                {"GIT_DIR": str(outer / ".git")},
+                {"GIT_DIR": str(outer / ".git"), "GIT_WORK_TREE": str(outer)},
+            ):
+                with self.subTest(extra=extra), mock.patch.dict(os.environ, extra):
+                    result = scan_staged(inner, load_default_rules(), Allowlist())
+                    self.assertEqual([f.path for f in result.findings], ["inner.txt"])
+                    self.assertEqual(git_root(inner), inner.resolve())
+
+    def test_custom_git_index_file_still_used_for_staged_scan(self) -> None:
+        secret = github_token()
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git(repo, "init", "-b", "main")
+            (repo / "tracked.txt").write_text("clean\n", encoding="utf-8")
+            git(repo, "add", ".")
+            git(repo, "commit", "-m", "base")
+            alt_index = repo / ".git" / "alt-index"
+            env = {**os.environ, "GIT_INDEX_FILE": str(alt_index)}
+            subprocess.run(["git", "read-tree", "HEAD"], cwd=repo, env=env, check=True, capture_output=True)
+            (repo / "extra.txt").write_text(secret + "\n", encoding="utf-8")
+            subprocess.run(["git", "add", "extra.txt"], cwd=repo, env=env, check=True, capture_output=True)
+            with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": str(alt_index)}):
+                found = scan_staged(repo, load_default_rules(), Allowlist()).findings
+        self.assertEqual([(f.path, f.rule_id) for f in found], [("extra.txt", "github-token")])
+
+    @unittest.skipIf(os.name == "nt", "POSIX trailing-space paths")
+    def test_repo_root_with_trailing_space_not_stripped(self) -> None:
+        secret = aws_access_key_id()
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            twin = base / "proj"
+            spaced = base / "proj "
+            for repo in (twin, spaced):
+                repo.mkdir()
+                git(repo, "init", "-b", "main")
+            (twin / "twin.txt").write_text(secret + "\n", encoding="utf-8")
+            git(twin, "add", ".")
+            (spaced / "spaced.txt").write_text("clean\n", encoding="utf-8")
+            git(spaced, "add", ".")
+
+            self.assertEqual(os.fsencode(git_root(spaced)), os.fsencode(spaced))
+            self.assertEqual(scan_staged(spaced, load_default_rules(), Allowlist()).findings, [])
+            twin_found = scan_staged(twin, load_default_rules(), Allowlist()).findings
+            self.assertEqual([f.path for f in twin_found], ["twin.txt"])
 
     @unittest.skipIf(os.name == "nt", "POSIX byte-path semantics")
     def test_non_utf8_repo_root_and_file_paths(self) -> None:

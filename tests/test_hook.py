@@ -5,6 +5,7 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 from leakwright.cli import main
 from leakwright.errors import LeakwrightError
@@ -64,6 +65,35 @@ class HookTests(unittest.TestCase):
             with self.assertRaisesRegex(LeakwrightError, "not a shell script"):
                 install_hook(repo)
             self.assertEqual(hook.read_text(encoding="utf-8"), body)
+
+    def test_install_hook_ignores_inherited_git_dir(self) -> None:
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outer = base / "outer"
+            inner = base / "inner"
+            for repo in (outer, inner):
+                repo.mkdir()
+                git(repo, "init", "-b", "main")
+            with mock.patch.dict(os.environ, {"GIT_DIR": str(outer / ".git")}):
+                action, hook = install_hook(inner)
+            self.assertEqual(action, "installed")
+            self.assertEqual(hook, inner / ".git" / "hooks" / "pre-commit")
+            self.assertFalse((outer / ".git" / "hooks" / "pre-commit").exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX trailing-space paths")
+    def test_install_hook_preserves_trailing_space_hooks_path(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git(repo, "init", "-b", "main")
+            git(repo, "config", "core.hooksPath", "myhooks ")
+            _, hook = install_hook(repo)
+            self.assertEqual(hook, repo / "myhooks " / "pre-commit")
+            self.assertTrue(hook.is_file())
+            (repo / "a.txt").write_text(aws_access_key_id() + "\n", encoding="utf-8")
+            git(repo, "add", "a.txt")
+            env = {**os.environ, "PYTHONPATH": str(ROOT)}
+            proc = subprocess.run(["git", "commit", "-m", "test"], cwd=repo, env=env, capture_output=True, check=False)
+            self.assertNotEqual(proc.returncode, 0)
 
     def test_hook_rejects_staged_secret(self) -> None:
         secret = aws_access_key_id()
