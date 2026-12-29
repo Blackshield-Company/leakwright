@@ -150,6 +150,27 @@ class ScannerTests(unittest.TestCase):
             self.assertEqual(code, 1, err.getvalue())
             self.assertNotIn(secret, out.getvalue())
 
+    @unittest.skipIf(os.name == "nt", "POSIX symlink semantics")
+    def test_explicit_file_through_symlinked_parent_uses_relative_name(self) -> None:
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            real = base / "real"
+            real.mkdir()
+            secret_file = real / "secret.txt"
+            secret_file.write_text(aws_access_key_id() + "\n", encoding="utf-8")
+            link_dir = base / "link_dir"
+            link_dir.symlink_to(real, target_is_directory=True)
+
+            result = scan_target(link_dir / "secret.txt", load_default_rules(), Allowlist())
+            self.assertEqual(result.errors, [])
+            self.assertEqual(result.files_scanned, 1)
+            self.assertEqual([f.path for f in result.findings], ["secret.txt"])
+
+            link_file = real / "alias.txt"
+            link_file.symlink_to(secret_file)
+            linked = scan_target(link_dir / "alias.txt", load_default_rules(), Allowlist())
+            self.assertEqual([f.path for f in linked.findings], ["alias.txt"])
+
     @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs POSIX permissions")
     def test_unreadable_subdirectories_and_root_record_errors(self) -> None:
         secret = aws_access_key_id()

@@ -90,8 +90,9 @@ def scan_target(
             return scan_staged(repo, rules, allow)
         return scan_history(repo, rules, allow)
     if path.is_file():
+        parent = path.parent.resolve()
         return _scan_files(
-            [path], path.parent, rules, allow, max_bytes=max_bytes, verbose=verbose, follow_symlinks=True
+            [parent / path.name], parent, rules, allow, max_bytes=max_bytes, verbose=verbose, follow_symlinks=True
         )
     if path.is_dir():
         return scan_directory(path, rules, allow, max_bytes=max_bytes, verbose=verbose)
