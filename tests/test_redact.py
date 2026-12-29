@@ -29,6 +29,27 @@ class RedactTests(unittest.TestCase):
         self.assertNotIn("KEYDATA", masked)
         self.assertIn("[redacted]", masked)
 
+    def test_short_and_multiline_values_leak_no_characters(self) -> None:
+        for secret in ("PRIVATE KEY", "ab\ncd", "x\ry", "\n".join(["ab"] * 4)):
+            masked = redact(secret)
+            self.assertNotIn("\n", masked)
+            self.assertNotIn("\r", masked)
+            for ch in set(secret) - {"*", "\n", "\r"}:
+                self.assertNotIn(ch, masked)
+
+        multiline = "header\n" + "Ab9Xy7Zq" * 4 + "\nfooter"
+        masked = redact(multiline)
+        self.assertEqual(masked, "****[redacted]")
+
+    def test_control_characters_removed_from_visible_affixes(self) -> None:
+        masked = redact("\x1b[2Jabcdefghijklmno\x07")
+        self.assertNotIn("\x1b", masked)
+        self.assertNotIn("\x07", masked)
+        for secret in ("", "a", "ab\ncd", "PRIVATE KEY", "x" * 15, "x" * 16, "x" * 32, "x" * 80, "x" * 81):
+            out = redact(secret)
+            self.assertNotIn("\n", out)
+            self.assertNotIn("\r", out)
+
 
 if __name__ == "__main__":
     unittest.main()

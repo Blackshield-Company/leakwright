@@ -55,6 +55,64 @@ class ReportTests(unittest.TestCase):
             if fmt != "text":
                 json.loads(output)
 
+    def test_text_report_escapes_control_characters_in_fields(self) -> None:
+        secret = aws_access_key_id()
+        finding = Finding(
+            rule_id="rule\nid",
+            description="desc\x1b[2J\nforged",
+            severity="high",
+            path="dir/evil\nleakwright: 0 findings.txt",
+            line=1,
+            column=1,
+            end_line=1,
+            end_column=21,
+            secret=secret,
+            commit="abc\r\n123",
+        )
+        rendered = render([finding], "text", load_default_rules())
+        lines = rendered.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[-1], "leakwright: 1 finding")
+        self.assertNotIn("\x1b", rendered)
+        self.assertIn("\\n", lines[0])
+        self.assertNotIn(secret, rendered)
+
+    def test_json_and_sarif_escaping_and_code_point_columns(self) -> None:
+        secret = aws_access_key_id()
+        rules = load_default_rules()
+        path = 'dir/a#b?c%d "x".txt'
+        findings = scan_text("😀 " + secret, rules, path=path)
+        self.assertEqual(len(findings), 1)
+        sarif = json.loads(render(findings, "sarif", rules))
+        run = sarif["runs"][0]
+        self.assertEqual(run["columnKind"], "unicodeCodePoints")
+        region = run["results"][0]["locations"][0]["physicalLocation"]["region"]
+        self.assertEqual(region["startColumn"], 3)
+        self.assertEqual(region["endColumn"], 23)
+        self.assertEqual(
+            run["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "dir/a%23b%3Fc%25d%20%22x%22.txt",
+        )
+
+        special = Finding(
+            rule_id='r"\\\n',
+            description="d\t\x00é",
+            severity="high",
+            path='p"\\name.txt',
+            line=1,
+            column=1,
+            end_line=1,
+            end_column=2,
+            secret=secret,
+            commit='c"\n',
+        )
+        payload = json.loads(render([special], "json", rules))
+        item = payload["findings"][0]
+        self.assertEqual(item["rule_id"], special.rule_id)
+        self.assertEqual(item["description"], special.description)
+        self.assertEqual(item["path"], special.path)
+        self.assertEqual(item["commit"], special.commit)
+
 
 if __name__ == "__main__":
     unittest.main()

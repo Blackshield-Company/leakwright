@@ -98,6 +98,7 @@ def render_sarif(findings: list[Finding], rules: list[Rule]) -> str:
                         "rules": [_sarif_rule(rule) for rule in rules],
                     }
                 },
+                "columnKind": "unicodeCodePoints",
                 "results": results,
             }
         ],
@@ -109,13 +110,24 @@ def _clean_str(text: str) -> str:
     return _SURROGATES_RE.sub("\ufffd", text)
 
 
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_NAMED_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+
+def _escape_text(value: str) -> str:
+    return _CONTROL_RE.sub(
+        lambda match: _NAMED_ESCAPES.get(match.group(), f"\\u{ord(match.group()):04x}"),
+        value,
+    )
+
+
 def _format_finding(finding: Finding) -> str:
     base = (
-        f"{finding.path}:{finding.line}:{finding.column}: {finding.rule_id}: "
-        f"{finding.description} [{finding.severity}] match={redact(finding.secret)}"
+        f"{_escape_text(finding.path)}:{finding.line}:{finding.column}: {_escape_text(finding.rule_id)}: "
+        f"{_escape_text(finding.description)} [{_escape_text(finding.severity)}] match={redact(finding.secret)}"
     )
     if finding.commit:
-        return f"{base} commit={finding.commit}"
+        return f"{base} commit={_escape_text(finding.commit)}"
     return base
 
 
