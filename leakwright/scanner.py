@@ -153,10 +153,31 @@ def scan_text(
     commit: str | None = None,
     line_offset: int = 0,
 ) -> list[Finding]:
+    return _scan_text(
+        text,
+        rules,
+        path=path,
+        allow=allow,
+        commit=commit,
+        line_offset=line_offset,
+        normalize_lines=True,
+    )
+
+
+def _scan_text(
+    text: str,
+    rules: list[Rule],
+    *,
+    path: str,
+    allow: Allowlist | None = None,
+    commit: str | None = None,
+    line_offset: int = 0,
+    normalize_lines: bool = True,
+) -> list[Finding]:
     allow = allow or Allowlist()
     if allow.ignores_path(path):
         return []
-    text = _normalize(text)
+    text = _normalize(text) if normalize_lines else text
     lowered = text.lower()
     line_index = text.split("\n")
     starts = _line_starts(text)
@@ -239,13 +260,14 @@ def _scan_chunks(chunks: list, rules: list[Rule], allow: Allowlist) -> ScanResul
             seen_paths.add(key)
             result.files_scanned += 1
         result.findings.extend(
-            scan_text(
+            _scan_text(
                 chunk.text,
                 rules,
                 path=chunk.path,
                 allow=allow,
                 commit=chunk.commit,
                 line_offset=max(chunk.start_line - 1, 0),
+                normalize_lines=False,
             )
         )
     result.findings = _dedupe_sort(result.findings)

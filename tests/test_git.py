@@ -221,6 +221,41 @@ class GitTests(unittest.TestCase):
         if os.name != "nt":
             self.assertIn(("db.url", "url-password"), ids)
 
+    def test_staged_positions_keep_git_lines_with_bare_cr_and_bom(self) -> None:
+        aws = aws_access_key_id()
+        gh = github_token()
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git(repo, "init", "-b", "main")
+            cr_path = repo / "cr.txt"
+            prefix = b"one\n\x0ctwo\r"
+            cr_path.write_bytes(prefix + aws.encode("ascii") + b"\n")
+            git(repo, "add", "cr.txt")
+
+            cr_findings = [
+                f for f in scan_staged(repo, load_default_rules(), Allowlist()).findings
+                if f.path == "cr.txt"
+            ]
+            self.assertEqual(len(cr_findings), 1)
+            self.assertEqual(cr_findings[0].line, 2)
+            self.assertEqual(cr_findings[0].end_line, 2)
+            self.assertEqual(cr_findings[0].column, len(prefix.split(b"\n")[-1].decode("ascii")) + 1)
+
+            bom_path = repo / "bom.txt"
+            bom_path.write_text("\n" * 5, encoding="utf-8")
+            git(repo, "add", "bom.txt")
+            git(repo, "commit", "-m", "base")
+            with bom_path.open("a", encoding="utf-8") as handle:
+                handle.write("\ufeff" + gh + "\n")
+            git(repo, "add", "bom.txt")
+            bom_findings = [
+                f for f in scan_staged(repo, load_default_rules(), Allowlist()).findings
+                if f.path == "bom.txt" and f.rule_id == "github-token"
+            ]
+            self.assertEqual(len(bom_findings), 1)
+            self.assertEqual(bom_findings[0].line, 6)
+            self.assertEqual(bom_findings[0].column, 2)
+
     def test_malformed_ref_history_fails_cleanly(self) -> None:
         with TemporaryDirectory() as tmp:
             repo = Path(tmp)
