@@ -315,13 +315,13 @@ def _span(match: object, group: int) -> tuple[int, int]:
     try:
         start, end = match.span(group)  # type: ignore[attr-defined]
     except IndexError:
-        return match.span(0)  # type: ignore[attr-defined]
+        return -1, -1
     if start < 0 or end < 0:
         # The chosen group did not take part: use the first group that did.
         for index in range(1, match.re.groups + 1):  # type: ignore[attr-defined]
             if match.start(index) >= 0:  # type: ignore[attr-defined]
                 return match.span(index)  # type: ignore[attr-defined]
-        return match.span(0)  # type: ignore[attr-defined]
+        return -1, -1
     return start, end
 
 

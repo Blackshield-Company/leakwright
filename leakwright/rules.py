@@ -25,7 +25,7 @@ def load_rules(path: Path) -> list[Rule]:
         raise LeakwrightError(f"cannot read rules file: {path}: {exc}") from exc
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise LeakwrightError(f"invalid rules JSON: {path}: {exc}") from exc
     if isinstance(data, list):
         items = data
@@ -88,7 +88,10 @@ def _parse_rule(item: object, index: int, path: Path) -> Rule:
     if entropy is not None:
         if isinstance(entropy, bool) or not isinstance(entropy, (int, float)):
             raise LeakwrightError(f"{rule_id}: entropy must be a number")
-        entropy = float(entropy)
+        try:
+            entropy = float(entropy)
+        except (OverflowError, ValueError) as exc:
+            raise LeakwrightError(f"{rule_id}: entropy must be a finite non-negative number") from exc
         if not math.isfinite(entropy) or entropy < 0:
             raise LeakwrightError(f"{rule_id}: entropy must be a finite non-negative number")
     secret_group = item.get("secret_group", 0)
@@ -107,8 +110,12 @@ def _parse_rule(item: object, index: int, path: Path) -> Rule:
             raise LeakwrightError(f"{rule_id}: {name} must be true or false")
     try:
         compiled = re.compile(pattern, re.MULTILINE)
-    except re.error as exc:
+    except (re.error, OverflowError, RecursionError) as exc:
         raise LeakwrightError(f"{rule_id}: invalid regex: {exc}") from exc
+    if secret_group > compiled.groups:
+        raise LeakwrightError(
+            f"{rule_id}: secret_group {secret_group} exceeds capture group count {compiled.groups}"
+        )
     return Rule(
         id=rule_id.strip(),
         description=description.strip(),

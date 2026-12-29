@@ -1,9 +1,12 @@
 import json
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from leakwright.allowlist import Allowlist
+from leakwright.cli import main
 from leakwright.errors import LeakwrightError
 from leakwright.rules import configure_rules, load_default_rules, load_rules
 from leakwright.scanner import scan_text
@@ -160,6 +163,58 @@ class RuleMatchTests(unittest.TestCase):
             path.write_text('{"no_rules": []}', encoding="utf-8")
             with self.assertRaisesRegex(LeakwrightError, "rules array"):
                 load_rules(path)
+
+
+    def test_regex_and_json_numeric_failures_exit_cleanly(self) -> None:
+        base = {"id": "r1", "description": "Test", "regex": "x", "severity": "high"}
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "rules.json"
+            payloads = [
+                json.dumps({"rules": [dict(base, regex="a{99999999999999999999}")]}),
+                json.dumps({"rules": [dict(base, regex="(" * 600 + "a" + ")" * 600)]}),
+                '{"rules":[{"id":"r1","description":"Test","regex":"x","entropy":' + "9" * 400 + "}]}",
+                '{"rules":[{"id":"r1","description":"Test","regex":"x","entropy":' + "9" * 5000 + "}]}",
+                "[" * 3000,
+            ]
+            for raw in payloads:
+                with self.subTest(prefix=raw[:30]):
+                    path.write_text(raw, encoding="utf-8")
+                    with self.assertRaises(LeakwrightError):
+                        load_rules(path)
+
+            bad_rule = dict(base, regex="a{99999999999999999999}")
+            path.write_text(json.dumps({"rules": [bad_rule]}), encoding="utf-8")
+            out, err = StringIO(), StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = main(["scan", str(root), "--rules", str(path)])
+            self.assertEqual(code, 2)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("invalid regex", err.getvalue())
+            self.assertNotIn("Traceback", err.getvalue())
+
+    def test_secret_group_range_and_unparticipating_group(self) -> None:
+        base = {"id": "r1", "description": "Test", "regex": "token=([A-Za-z]+)", "secret_group": 2}
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rules.json"
+            path.write_text(json.dumps({"rules": [base]}), encoding="utf-8")
+            with self.assertRaisesRegex(LeakwrightError, "secret_group"):
+                load_rules(path)
+
+            base["regex"] = "x(a)?"
+            base["secret_group"] = 1
+            path.write_text(json.dumps({"rules": [base]}), encoding="utf-8")
+            rules = load_rules(path)
+            self.assertEqual(scan_text("x", rules), [])
+
+        value = high_entropy_value()
+        found = [
+            f
+            for f in scan_text(f"password = '{value}'", load_default_rules(), path="a.py")
+            if f.rule_id == "generic-high-entropy"
+        ]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].secret, value)
 
 
 if __name__ == "__main__":
