@@ -188,6 +188,36 @@ class CliTests(unittest.TestCase):
             finally:
                 locked.chmod(0o644)
 
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs POSIX permissions")
+    def test_unsearchable_parent_paths_exit_2_without_traceback(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "clean.txt").write_text("clean\n", encoding="utf-8")
+            locked = root / "locked"
+            locked.mkdir()
+            (locked / "target.txt").write_text("clean\n", encoding="utf-8")
+            (locked / "rules.json").write_text("[]\n", encoding="utf-8")
+            (locked / "allow.ignore").write_text("\n", encoding="utf-8")
+            locked.chmod(0o000)
+            try:
+                cases = (
+                    ["scan", str(locked / "target.txt")],
+                    ["scan", str(root), "--rules", str(locked / "rules.json")],
+                    ["scan", str(root), "--allowlist", str(locked / "allow.ignore")],
+                    ["scan", str(root), "-o", str(locked / "sub" / "report.json")],
+                    ["install-hook", str(locked / "sub")],
+                )
+                for argv in cases:
+                    with self.subTest(argv=argv):
+                        code, out, err = run_main(argv)
+                        self.assertEqual(code, 2)
+                        self.assertEqual(out, "")
+                        self.assertTrue(err.startswith("leakwright:"), err)
+                        self.assertIn(str(locked), err)
+                        self.assertNotIn("Traceback", err)
+            finally:
+                locked.chmod(0o755)
+
     @unittest.skipIf(os.name == "nt", "POSIX byte filenames")
     def test_non_utf8_filename_all_formats_and_files(self) -> None:
         secret = aws_access_key_id()

@@ -26,7 +26,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
         return 0
-    except LeakwrightError as exc:
+    except (LeakwrightError, OSError) as exc:
         print(f"leakwright: {exc}", file=sys.stderr)
         return 2
 
