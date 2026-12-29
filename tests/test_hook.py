@@ -1,4 +1,5 @@
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -168,6 +169,96 @@ class HookTests(unittest.TestCase):
             code, err = run_cli(["install-hook", str(repo)])
             self.assertEqual(code, 2)
             self.assertIn("not a shell script", err)
+
+    def test_non_utf8_existing_hook_bytes_preserved(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX hook byte semantics")
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git(repo, "init", "-b", "main")
+            hook = repo / ".git" / "hooks" / "pre-commit"
+            original_tail = b"echo 'caf\xe9'\r\nexit 0\r\n"
+            hook.write_bytes(b"#!/bin/sh\r\n" + original_tail)
+            hook.chmod(0o755)
+            self.assertEqual(install_hook(repo)[0], "updated")
+            data = hook.read_bytes()
+            self.assertIn(original_tail, data)
+            self.assertIn(b"# leakwright-hook\n", data)
+
+    def test_unchanged_requires_complete_executable_block(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git(repo, "init", "-b", "main")
+            _, hook = install_hook(repo)
+            hook.chmod(0o644)
+            action, _ = install_hook(repo)
+            self.assertEqual(action, "updated")
+            self.assertTrue(hook.stat().st_mode & 0o111)
+
+            hook.write_text("#!/bin/sh\n# see # leakwright-hook docs\nexit 0\n", encoding="utf-8")
+            hook.chmod(0o755)
+            self.assertEqual(install_hook(repo)[0], "updated")
+            text = hook.read_text(encoding="utf-8")
+            self.assertIn("# end leakwright-hook", text)
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlink semantics")
+    def test_symlink_hooks_never_write_through_to_target(self) -> None:
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            git(repo, "init", "-b", "main")
+            target = base / "shared-hook.sh"
+            target_body = b"#!/bin/sh\necho shared\n"
+            target.write_bytes(target_body)
+            target.chmod(0o755)
+            hook = repo / ".git" / "hooks" / "pre-commit"
+            hook.symlink_to(target)
+
+            with self.assertRaisesRegex(LeakwrightError, "symlink"):
+                install_hook(repo)
+            self.assertTrue(hook.is_symlink())
+            self.assertEqual(target.read_bytes(), target_body)
+
+            self.assertEqual(install_hook(repo, force=True)[0], "installed")
+            self.assertFalse(hook.is_symlink())
+            self.assertTrue(hook.is_file())
+            self.assertEqual(target.read_bytes(), target_body)
+
+            hook.unlink()
+            missing_target = base / "must-not-exist"
+            hook.symlink_to(missing_target)
+            with self.assertRaisesRegex(LeakwrightError, "symlink"):
+                install_hook(repo)
+            self.assertFalse(missing_target.exists())
+            install_hook(repo, force=True)
+            self.assertFalse(hook.is_symlink())
+            self.assertFalse(missing_target.exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX PATH and symlink semantics")
+    def test_python_fallback_not_shadowed_by_repo_module(self) -> None:
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            git(repo, "init", "-b", "main")
+            _, hook = install_hook(repo)
+            bindir = base / "bin"
+            bindir.mkdir()
+            os.symlink(sys.executable, bindir / "python3")
+            os.symlink(shutil.which("git") or "git", bindir / "git")
+
+            marker = base / "shadow-ran"
+            (repo / "leakwright.py").write_text(
+                f"from pathlib import Path\nPath({str(marker)!r}).touch()\nraise SystemExit(0)\n",
+                encoding="utf-8",
+            )
+            (repo / "app.txt").write_text(aws_access_key_id() + "\n", encoding="utf-8")
+            git(repo, "add", ".")
+            env = {**os.environ, "PATH": str(bindir), "PYTHONPATH": str(ROOT)}
+            proc = subprocess.run(["/bin/sh", str(hook)], cwd=repo, env=env, capture_output=True, check=False)
+            self.assertEqual(proc.returncode, 1, proc.stderr.decode("utf-8", errors="replace"))
+            self.assertFalse(marker.exists())
 
     @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs POSIX permissions")
     def test_install_hook_permission_errors_wrapped(self) -> None:
