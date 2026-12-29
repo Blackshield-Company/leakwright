@@ -1,3 +1,4 @@
+import time
 import unittest
 from contextlib import redirect_stderr
 from io import StringIO
@@ -7,7 +8,9 @@ from tempfile import TemporaryDirectory
 from leakwright.allowlist import Allowlist, glob_match, load_allowlist, parse_allowlist
 from leakwright.cli import main
 from leakwright.errors import LeakwrightError
-from tests.support import ROOT
+from leakwright.rules import load_default_rules
+from leakwright.scanner import scan_text
+from tests.support import ROOT, aws_access_key_id
 
 
 class AllowlistTests(unittest.TestCase):
@@ -97,6 +100,49 @@ class AllowlistTests(unittest.TestCase):
         for bad in ("rule:foo path:\n", "rule: path:bar/**\n", "rule:\n", "path:\n", "regex:\n"):
             with self.subTest(bad=bad), self.assertRaises(LeakwrightError):
                 parse_allowlist(bad)
+
+    def test_inline_allow_requires_comment_and_well_formed_ids(self) -> None:
+        allow = Allowlist()
+        directive = "leakwright:" + "allow"
+        embedded_secret = directive + "-Ab9Xy7Zq"
+        for line in (
+            f'password = "{embedded_secret}"',
+            "x = not" + directive,
+            'u = "https://example.com/?x=' + directive + '"',
+            "x # leakwright:allow ,github-token",
+            "x # leakwright:allow @github-token",
+            "x # leakwright:allow -github-token",
+            "x # leakwright:allow github-token/extra",
+        ):
+            with self.subTest(line=line):
+                self.assertFalse(allow.inline_allows([line], "github-token"))
+                self.assertFalse(allow.inline_allows([line], "aws-access-key-id"))
+
+        self.assertTrue(allow.inline_allows(["x // leakwright:allow github-token"], "github-token"))
+        self.assertTrue(allow.inline_allows(["x=1;// leakwright:allow"], "github-token"))
+
+        url_and_key = 'u = "https://example.com/?x=' + directive + '" key = "' + aws_access_key_id() + '"'
+        ids = {f.rule_id for f in scan_text(url_and_key, load_default_rules())}
+        self.assertIn("aws-access-key-id", ids)
+        secret_text = "password = " + repr(embedded_secret)
+        ids = {f.rule_id for f in scan_text(secret_text, load_default_rules())}
+        self.assertIn("generic-high-entropy", ids)
+
+    def test_glob_with_many_double_stars_is_not_exponential(self) -> None:
+        path = "/".join(["a"] * 20 + ["b"])
+        pattern = "/".join(["**"] * 10 + ["zzz"])
+        start = time.monotonic()
+        self.assertFalse(glob_match(path, pattern))
+        self.assertLess(time.monotonic() - start, 0.2)
+        self.assertTrue(glob_match("a/b", "a/**/b"))
+        self.assertTrue(glob_match("a/x/y/b", "a/**/b"))
+        self.assertTrue(glob_match("a/x/y/c", "a/**/**/c"))
+
+    def test_allowlist_regex_overflow_and_recursion_wrapped(self) -> None:
+        for pattern in ("a{99999999999999999999}", "(" * 600 + "a" + ")" * 600):
+            with self.subTest(pattern=pattern[:12]), self.assertRaises(LeakwrightError) as caught:
+                parse_allowlist("# header\nregex:" + pattern + "\n")
+            self.assertIn(":2:", str(caught.exception))
 
     def test_non_utf8_allowlist_raises_clean_cli_error(self) -> None:
         with TemporaryDirectory() as tmp:

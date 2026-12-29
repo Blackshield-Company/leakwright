@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 from leakwright.errors import LeakwrightError
 
 INLINE_RE = re.compile(
-    r"leakwright:allow\b(?:[ \t]+([A-Za-z0-9][A-Za-z0-9_.-]*(?:[ \t]*,[ \t]*[A-Za-z0-9][A-Za-z0-9_.-]*)*))?"
+    r"(?:^|[ \t;])(?:#|//)[ \t]*leakwright:allow(?![A-Za-z0-9_-])(?:"
+    r"[ \t]+([A-Za-z0-9][A-Za-z0-9_.-]*(?:[ \t]*,[ \t]*[A-Za-z0-9][A-Za-z0-9_.-]*)*)(?![A-Za-z0-9_/.-])"
+    r"|(?![ \t]+(?:[,@A-Za-z0-9_/]|-[A-Za-z0-9]))"
+    r")"
 )
 
 
@@ -33,24 +37,32 @@ def _strip_prefix(value: str) -> str:
             return value
 
 
+@lru_cache(maxsize=512)
 def _glob_regex(pattern: str) -> re.Pattern[str]:
     parts: list[str] = ["^"]
     index = 0
+    last_double_star_slash = False
     while index < len(pattern):
         if pattern.startswith("**/", index):
-            parts.append("(?:.*/)?")
+            if not last_double_star_slash:
+                parts.append("(?:[^/]+/)*")
+            last_double_star_slash = True
             index += 3
         elif pattern.startswith("**", index):
             parts.append(".*")
+            last_double_star_slash = False
             index += 2
         elif pattern[index] == "*":
             parts.append("[^/]*")
+            last_double_star_slash = False
             index += 1
         elif pattern[index] == "?":
             parts.append("[^/]")
+            last_double_star_slash = False
             index += 1
         else:
             parts.append(re.escape(pattern[index]))
+            last_double_star_slash = False
             index += 1
     parts.append("$")
     return re.compile("".join(parts))
@@ -135,7 +147,7 @@ def parse_allowlist(text: str, *, origin: str = ".leakwrightignore") -> Allowlis
                 raise LeakwrightError(f"{origin}:{number}: empty regex")
             try:
                 regexes.append(re.compile(pattern))
-            except re.error as exc:
+            except (re.error, OverflowError, RecursionError) as exc:
                 raise LeakwrightError(f"{origin}:{number}: invalid regex: {exc}") from exc
             continue
         paths.append(line)

@@ -282,7 +282,9 @@ def _collect(
         secret = text[start:end]
         line, column = _offset_to_pos(starts, start)
         end_line, end_column = _offset_to_pos(starts, end)
-        spanned = line_index[line - 1 : end_line] if line_index else []
+        last_line = end_line - 1 if end_column == 1 and end > start else end_line
+        last_line = max(line, last_line)
+        spanned = line_index[line - 1 : last_line] if line_index else []
         if allow.inline_allows(spanned, rule.id) or allow.ignores_secret(secret, spanned):
             continue
         if rule.skip_placeholders and is_url_placeholder(secret):

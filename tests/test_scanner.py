@@ -56,6 +56,28 @@ class ScannerTests(unittest.TestCase):
         allow = parse_allowlist("regex:" + "AK" + "IAFAKE")
         self.assertEqual(scan_text(secret, load_default_rules(), path="a.txt", allow=allow), [])
 
+    def test_multiline_match_not_suppressed_by_following_line(self) -> None:
+        import re
+
+        from leakwright.models import Rule
+
+        rule = Rule(
+            id="multiline-marker",
+            description="test multiline",
+            pattern=r"token=[^\n]+\n",
+            regex=re.compile(r"token=[^\n]+\n"),
+        )
+        text = "token=secretvalue\n# leakwright:allow\n"
+        found = scan_text(text, [rule], allow=Allowlist())
+        self.assertEqual(len(found), 1)
+        self.assertEqual((found[0].line, found[0].end_line), (1, 2))
+
+        allow = parse_allowlist("regex:ALLOWED_LINE\n")
+        self.assertEqual(scan_text("token=ALLOWED_LINE\n", [rule], allow=allow), [])
+        for following in ("ALLOWED_LINE\n", "leakwright:allow\n"):
+            text = "token=secretvalue\n" + following
+            self.assertEqual(len(scan_text(text, [rule], allow=allow)), 1)
+
     def test_entropy_override_and_disable(self) -> None:
         high = "api_key" + " = \"" + high_entropy_value() + "\"\n"
         low = "api_key" + " = \"" + low_entropy_value() + "\"\n"
