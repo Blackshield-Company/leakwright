@@ -1,3 +1,5 @@
+import errno
+import io
 import json
 import os
 import subprocess
@@ -11,7 +13,17 @@ from unittest import mock
 from leakwright.allowlist import Allowlist
 from leakwright.cli import main
 from leakwright.errors import LeakwrightError
-from leakwright.gitutil import _git_unquote, added_chunks, git_root
+from leakwright.gitutil import (
+    _git_env,
+    _git_unquote,
+    _history_lines,
+    added_chunks,
+    git_root,
+    hooks_directory,
+    iter_commit_messages,
+    iter_history_diffs,
+    staged_diff,
+)
 from leakwright.rules import load_default_rules
 from leakwright.scanner import scan_directory, scan_history, scan_staged, scan_text
 from tests.support import ROOT, aws_access_key_id, github_token, git
@@ -439,6 +451,206 @@ class GitTests(unittest.TestCase):
             self.assertEqual(len(history.findings), 2)
             for finding in history.findings:
                 finding.path.encode("utf-8")
+
+
+class GitUtilEdgeTests(unittest.TestCase):
+    def test_staged_diff_empty_history_and_error_fallbacks(self) -> None:
+        cases = [
+            (128, "fatal: your current branch 'main' does not have any commits yet", "", ""),
+            (128, "", "fatal: ambiguous argument 'HEAD': unknown revision", ""),
+            (128, "fatal: BAD REVISION 'HEAD'", "", ""),
+            (1, "", "custom diff failure", "custom diff failure"),
+            (1, "  fatal: disk error  \n", "ignored stdout", "fatal: disk error"),
+            (1, "", "", "git diff --cached failed"),
+        ]
+        with mock.patch("leakwright.gitutil._ensure_git"), mock.patch("leakwright.gitutil._run") as run_mock:
+            for code, stderr, stdout, expected_error in cases:
+                with self.subTest(code=code, stderr=stderr, stdout=stdout):
+                    run_mock.return_value = subprocess.CompletedProcess([], code, stdout, stderr)
+                    if expected_error:
+                        with self.assertRaises(LeakwrightError) as caught:
+                            staged_diff(Path.cwd())
+                        self.assertEqual(str(caught.exception), expected_error)
+                    else:
+                        self.assertEqual(staged_diff(Path.cwd()), "")
+
+    def test_iter_commit_messages_parsing_empty_history_and_failures(self) -> None:
+        sha_one = "a" * 40
+        sha_two = "b" * 40
+        body = f"{sha_one}\0subject one\n\nbody two\0\n{sha_two}\0second subject\0\n"
+        with mock.patch("leakwright.gitutil._ensure_git"), mock.patch("leakwright.gitutil._run") as run_mock:
+            run_mock.return_value = subprocess.CompletedProcess([], 0, body, "")
+            self.assertEqual(
+                list(iter_commit_messages(Path.cwd())),
+                [(sha_one, "subject one\n\nbody two"), (sha_two, "second subject")],
+            )
+
+            for stderr in (
+                "fatal: your current branch 'main' does not have any commits yet",
+                "fatal: ambiguous argument 'HEAD': unknown revision",
+                "fatal: BAD REVISION 'HEAD'",
+            ):
+                with self.subTest(stderr=stderr):
+                    run_mock.return_value = subprocess.CompletedProcess([], 128, "", stderr)
+                    self.assertEqual(list(iter_commit_messages(Path.cwd())), [])
+
+            run_mock.return_value = subprocess.CompletedProcess([], 128, "", "fatal: bad object deadbeef\n")
+            with self.assertRaises(LeakwrightError) as caught:
+                list(iter_commit_messages(Path.cwd()))
+            self.assertEqual(str(caught.exception), "fatal: bad object deadbeef")
+
+            run_mock.return_value = subprocess.CompletedProcess([], 2, "", "")
+            with self.assertRaises(LeakwrightError) as caught:
+                list(iter_commit_messages(Path.cwd()))
+            self.assertEqual(str(caught.exception), "git log failed")
+
+    def test_history_lines_stream_bytes_and_exit_paths(self) -> None:
+        class FakePopen:
+            def __init__(self, out: bytes = b"", err: bytes = b"", rc: int = 0) -> None:
+                self.stdout = io.BytesIO(out)
+                self.stderr = io.BytesIO(err)
+                self._rc = rc
+                self.waited = False
+
+            def wait(self) -> int:
+                self.waited = True
+                return self._rc
+
+        def assert_cleaned(proc: FakePopen) -> None:
+            self.assertTrue(proc.waited)
+            self.assertTrue(proc.stdout.closed)
+            self.assertTrue(proc.stderr.closed)
+
+        with mock.patch("leakwright.gitutil._ensure_git"):
+            with mock.patch("leakwright.gitutil.subprocess.Popen", side_effect=OSError(errno.ENOENT, "no git")):
+                with self.assertRaises(LeakwrightError) as caught:
+                    list(_history_lines(Path.cwd()))
+            self.assertIn("cannot run git: no git", str(caught.exception))
+            self.assertIsInstance(caught.exception.__cause__, OSError)
+
+            normal = FakePopen(b"line one\rstill line\n\xff\xfe\n", b"", 0)
+            with mock.patch("leakwright.gitutil.subprocess.Popen", return_value=normal):
+                self.assertEqual(list(_history_lines(Path.cwd())), ["line one\rstill line\n", "\ufffd\ufffd\n"])
+            assert_cleaned(normal)
+
+            partial = FakePopen(b"only line\n", b"", 0)
+            with mock.patch("leakwright.gitutil.subprocess.Popen", return_value=partial):
+                gen = _history_lines(Path.cwd())
+                self.assertEqual(next(gen), "only line\n")
+                gen.close()
+            assert_cleaned(partial)
+
+            empty_hist = FakePopen(b"", b"fatal: ambiguous argument 'HEAD': unknown revision", 1)
+            with mock.patch("leakwright.gitutil.subprocess.Popen", return_value=empty_hist):
+                self.assertEqual(list(_history_lines(Path.cwd())), [])
+            assert_cleaned(empty_hist)
+
+            corrupt = FakePopen(b"", b"fatal: corrupt packfile\n", 4)
+            with mock.patch("leakwright.gitutil.subprocess.Popen", return_value=corrupt):
+                with self.assertRaises(LeakwrightError) as caught:
+                    list(_history_lines(Path.cwd()))
+            self.assertEqual(str(caught.exception), "fatal: corrupt packfile")
+            assert_cleaned(corrupt)
+
+            silent_fail = FakePopen(b"", b"", 3)
+            with mock.patch("leakwright.gitutil.subprocess.Popen", return_value=silent_fail):
+                with self.assertRaises(LeakwrightError) as caught:
+                    list(_history_lines(Path.cwd()))
+            self.assertEqual(str(caught.exception), "git log -p failed with exit 3")
+            assert_cleaned(silent_fail)
+
+    def test_iter_history_diffs_commit_header_validation(self) -> None:
+        lines = [
+            "preamble before any commit\n",
+            "COMMIT 123456\n",
+            f"COMMIT {'a' * 7}\n",
+            "+first\n",
+            "COMMIT not-a-valid-hash\n",
+            "+second\n",
+            f"COMMIT {'B' * 40}\r\n",
+            "+third\r\n",
+            f"COMMIT {'c' * 7}\n",
+        ]
+        with mock.patch("leakwright.gitutil._history_lines", return_value=iter(lines)):
+            result = list(iter_history_diffs(Path.cwd()))
+        self.assertEqual(result, [
+            ("a" * 7, "+first\nCOMMIT not-a-valid-hash\n+second\n"),
+            ("B" * 40, "+third\r\n"),
+            ("c" * 7, ""),
+        ])
+
+    def test_git_env_and_ensure_git_version_failure(self) -> None:
+        with mock.patch.dict(os.environ, {
+            "GIT_DIR": "injected-git-dir",
+            "GIT_WORK_TREE": "injected-work-tree",
+            "GIT_COMMON_DIR": "injected-common-dir",
+        }):
+            env = _git_env()
+            self.assertNotIn("GIT_DIR", env)
+            self.assertNotIn("GIT_WORK_TREE", env)
+            self.assertNotIn("GIT_COMMON_DIR", env)
+            self.assertEqual(env["GIT_NO_LAZY_FETCH"], "1")
+            self.assertEqual(env["LC_ALL"], "C")
+            self.assertEqual(os.environ["GIT_DIR"], "injected-git-dir")
+
+        failed = subprocess.CompletedProcess(["git", "--version"], 1, b"", b"permission denied")
+        with mock.patch("leakwright.gitutil._run_bytes", return_value=failed):
+            with self.assertRaises(LeakwrightError) as caught:
+                git_root(Path.cwd())
+        self.assertEqual(str(caught.exception), "git is not installed or not on PATH")
+
+    def test_hooks_directory_resolves_relative_git_output(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            proc = subprocess.CompletedProcess(["git"], 0, b".git/custom-hooks\n", b"")
+            with mock.patch("leakwright.gitutil._run_bytes", return_value=proc):
+                resolved = hooks_directory(repo)
+            self.assertEqual(resolved, (repo.resolve() / ".git" / "custom-hooks").resolve())
+            self.assertTrue(resolved.is_absolute())
+
+    def test_git_unquote_unknown_and_trailing_escapes(self) -> None:
+        self.assertEqual(_git_unquote('"\\303\\244\\7\\12x"'), "\u00e4\x07\nx")
+        self.assertEqual(_git_unquote('"a\\qb\\z"'), "aqbz")
+        trailing = '"' + "abc" + "\\" + '"'
+        self.assertEqual(_git_unquote(trailing), "abc\\")
+
+    def test_history_conflict_resolution_merge_scans_combined_diff(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git(repo, "init", "-b", "main")
+            target = repo / "conflict.txt"
+            target.write_text("top\nbase\nbottom\n", encoding="utf-8")
+            git(repo, "add", ".")
+            git(repo, "commit", "-m", "base")
+
+            git(repo, "checkout", "-b", "side")
+            target.write_text("top\nside line\nbottom\n", encoding="utf-8")
+            git(repo, "commit", "-am", "side")
+            git(repo, "checkout", "main")
+            target.write_text("top\nmain line\nbottom\n", encoding="utf-8")
+            git(repo, "commit", "-am", "main")
+
+            git(repo, "merge", "side", check=False)
+            target.write_text(
+                "top\n" + aws_access_key_id() + "\n" + github_token() + "\nbottom\n",
+                encoding="utf-8",
+            )
+            git(repo, "add", "conflict.txt")
+            git(repo, "commit", "-m", "resolve merge")
+            merge_sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+
+            result = scan_history(repo, load_default_rules(), Allowlist())
+
+        self.assertEqual(result.errors, [])
+        self.assertEqual(
+            {(f.path, f.line, f.rule_id) for f in result.findings},
+            {
+                ("conflict.txt", 2, "aws-access-key-id"),
+                ("conflict.txt", 3, "github-token"),
+            },
+        )
+        self.assertTrue(result.findings)
+        self.assertTrue(all(f.commit == merge_sha for f in result.findings))
 
 
 if __name__ == "__main__":

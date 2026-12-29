@@ -1,3 +1,4 @@
+import errno
 import os
 import shutil
 import stat
@@ -314,6 +315,96 @@ class HookTests(unittest.TestCase):
                 self.assertNotIn("Traceback", err.getvalue())
             finally:
                 hook.chmod(0o755)
+
+
+class HookEdgeTests(unittest.TestCase):
+    def test_non_regular_hook_rejected_even_with_force(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git(repo, "init", "-b", "main")
+            hooks = repo / ".git" / "hooks"
+            hooks.mkdir(parents=True, exist_ok=True)
+            hook = hooks / "pre-commit"
+            original = b"#!/bin/sh\necho keep\n"
+            hook.write_bytes(original)
+            hook.chmod(0o755)
+
+            real_is_file = Path.is_file
+
+            def fake_is_file(self: Path) -> bool:
+                if self == hook:
+                    return False
+                return real_is_file(self)
+
+            with mock.patch.object(Path, "is_file", fake_is_file):
+                for force in (False, True):
+                    with self.subTest(force=force):
+                        with self.assertRaisesRegex(LeakwrightError, "is not a regular file"):
+                            install_hook(repo, force=force)
+
+            self.assertEqual(hook.read_bytes(), original)
+
+    def test_failed_atomic_replace_keeps_hook_and_cleans_temp(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git(repo, "init", "-b", "main")
+            hooks = repo / ".git" / "hooks"
+            hooks.mkdir(parents=True, exist_ok=True)
+            hook = hooks / "pre-commit"
+            original = b"#!/bin/sh\necho original\n"
+            hook.write_bytes(original)
+            hook.chmod(0o755)
+
+            with mock.patch("leakwright.hook.os.replace", side_effect=OSError(errno.EACCES, "replace denied")):
+                with self.assertRaises(LeakwrightError) as caught:
+                    install_hook(repo)
+            self.assertIn("cannot install pre-commit hook", str(caught.exception))
+            self.assertIn("replace denied", str(caught.exception))
+            self.assertIsInstance(caught.exception.__cause__, OSError)
+            self.assertEqual(hook.read_bytes(), original)
+            self.assertEqual(list(hooks.glob(".pre-commit-*")), [])
+
+    def test_temp_cleanup_unlink_failure_does_not_mask_primary_error(self) -> None:
+        real_unlink = os.unlink
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git(repo, "init", "-b", "main")
+            hooks = repo / ".git" / "hooks"
+            hooks.mkdir(parents=True, exist_ok=True)
+            hook = hooks / "pre-commit"
+            hook.write_text("#!/bin/sh\necho original\n", encoding="utf-8")
+
+            def selective_unlink(path, *args, **kwargs) -> None:
+                name = os.fspath(path)
+                if ".pre-commit-" in os.path.basename(name):
+                    raise OSError(errno.EACCES, "cleanup denied")
+                real_unlink(path, *args, **kwargs)
+
+            with mock.patch("leakwright.hook.os.replace", side_effect=OSError(errno.EIO, "primary replace failure")):
+                with mock.patch("leakwright.hook.os.unlink", side_effect=selective_unlink):
+                    with self.assertRaises(LeakwrightError) as caught:
+                        install_hook(repo)
+
+            self.assertIn("primary replace failure", str(caught.exception))
+            self.assertNotIn("cleanup denied", str(caught.exception))
+            leftovers = list(hooks.glob(".pre-commit-*"))
+            self.assertEqual(len(leftovers), 1)
+            self.assertTrue(hook.read_text(encoding="utf-8").startswith("#!/bin/sh\necho original\n"))
+            for leftover in leftovers:
+                leftover.unlink()
+            self.assertEqual(list(hooks.glob(".pre-commit-*")), [])
+
+    def test_install_hook_from_subdirectory_targets_repo_hooks_dir(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git(repo, "init", "-b", "main")
+            subdir = repo / "nested" / "child"
+            subdir.mkdir(parents=True)
+            action, hook = install_hook(subdir)
+            self.assertEqual(action, "installed")
+            self.assertEqual(hook, repo / ".git" / "hooks" / "pre-commit")
+            self.assertTrue(hook.is_file())
+            self.assertFalse((subdir / ".git").exists())
 
 
 if __name__ == "__main__":
