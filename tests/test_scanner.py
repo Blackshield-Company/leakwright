@@ -1,4 +1,6 @@
+import errno
 import os
+import re
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
@@ -9,13 +11,16 @@ from unittest import mock
 
 from leakwright.allowlist import Allowlist, parse_allowlist
 from leakwright.cli import main
+from leakwright.errors import LeakwrightError
+from leakwright.models import Rule
 from leakwright.rules import configure_rules, load_default_rules
-from leakwright.scanner import scan_directory, scan_target, scan_text
+from leakwright.scanner import _relative, _scan_files, scan_directory, scan_staged, scan_target, scan_text
 from tests.support import (
     ROOT,
     all_secrets,
     aws_access_key_id,
     github_token,
+    git,
     high_entropy_value,
     low_entropy_value,
 )
@@ -303,6 +308,247 @@ class ScannerTests(unittest.TestCase):
             (root / "be.txt").write_bytes(b"\x00\x00\xfe\xff" + token.encode("utf-32-be"))
             result = scan_directory(root, load_default_rules(), Allowlist())
         self.assertEqual({f.path for f in result.findings}, {"le.txt", "be.txt"})
+
+
+class ScannerEdgeTests(unittest.TestCase):
+    def test_scan_target_direct_validation_and_staged(self) -> None:
+        rules = load_default_rules()
+        allow = Allowlist()
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            regular = root / "one.txt"
+            regular.write_text("clean\n", encoding="utf-8")
+
+            with self.assertRaisesRegex(LeakwrightError, "mutually exclusive"):
+                scan_target(root, rules, allow, staged=True, history=True)
+            with self.assertRaisesRegex(LeakwrightError, "path does not exist"):
+                scan_target(root / "missing", rules, allow)
+            for flag in ("staged", "history"):
+                with self.subTest(flag=flag), self.assertRaisesRegex(LeakwrightError, "require a directory"):
+                    scan_target(regular, rules, allow, **{flag: True})
+
+            repo = root / "repo"
+            repo.mkdir()
+            git(repo, "init", "-b", "main")
+            (repo / "staged.txt").write_text(aws_access_key_id() + "\n", encoding="utf-8")
+            git(repo, "add", "staged.txt")
+            result = scan_target(repo, rules, allow, staged=True)
+            self.assertEqual(result.errors, [])
+            self.assertEqual(result.files_scanned, 1)
+            self.assertEqual([(f.path, f.rule_id, f.commit) for f in result.findings], [
+                ("staged.txt", "aws-access-key-id", None)
+            ])
+
+    def test_verbose_skips_and_nonverbose_skip_list(self) -> None:
+        secret = aws_access_key_id()
+        rules = load_default_rules()
+        allow = parse_allowlist("path:skipme.txt\n")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "big.txt").write_text("x" * 200, encoding="utf-8")
+            (root / "clean.txt").write_text("clean text\n", encoding="utf-8")
+            (root / "image.PNG").write_text(secret + "\n", encoding="utf-8")
+            (root / "raw.dat").write_bytes(b"\x00" + secret.encode("ascii"))
+            (root / "secret.txt").write_text(secret + "\n", encoding="utf-8")
+            (root / "skipme.txt").write_text(secret + "\n", encoding="utf-8")
+
+            quiet = scan_directory(root, rules, allow, max_bytes=100)
+            verbose = scan_directory(root, rules, allow, max_bytes=100, verbose=True)
+
+        self.assertEqual(quiet.skipped, [])
+        self.assertEqual(verbose.skipped, [
+            "binary: image.PNG",
+            "binary: raw.dat",
+            "allowlist: skipme.txt",
+        ])
+        self.assertEqual(quiet.files_scanned, 2)
+        self.assertEqual(verbose.files_scanned, 2)
+        self.assertEqual(quiet.warnings, ["not scanned, larger than 100 bytes: big.txt"])
+        self.assertEqual(verbose.warnings, quiet.warnings)
+        self.assertEqual([(f.path, f.rule_id) for f in verbose.findings], [("secret.txt", "aws-access-key-id")])
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlink semantics")
+    def test_scan_files_symlink_fallback_without_nofollow(self) -> None:
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "scan"
+            root.mkdir()
+            target = base / "target.txt"
+            target.write_text(aws_access_key_id() + "\n", encoding="utf-8")
+            link = root / "link.txt"
+            link.symlink_to(target)
+
+            with mock.patch.object(os, "O_NOFOLLOW", 0, create=True):
+                result = _scan_files(
+                    [link], root, load_default_rules(), Allowlist(), max_bytes=1000, verbose=True
+                )
+        self.assertEqual(result.findings, [])
+        self.assertEqual(result.errors, [])
+        self.assertEqual(result.skipped, [])
+        self.assertEqual(result.files_scanned, 0)
+
+    def test_size_limit_exact_boundary_and_post_stat_growth(self) -> None:
+        rules = load_default_rules()
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "boundary"
+            root.mkdir()
+            (root / "exact.txt").write_bytes(b"a" * 32)
+            (root / "over.txt").write_bytes(b"b" * 33)
+            exact = scan_directory(root, rules, Allowlist(), max_bytes=32)
+        self.assertEqual(exact.files_scanned, 1)
+        self.assertEqual(exact.errors, [])
+        self.assertEqual(exact.warnings, ["not scanned, larger than 32 bytes: over.txt"])
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "growing.txt").write_text((aws_access_key_id() + "\n") * 3, encoding="utf-8")
+            real_fstat = os.fstat
+
+            def fake_fstat(fd: int) -> SimpleNamespace:
+                info = real_fstat(fd)
+                return SimpleNamespace(st_mode=info.st_mode, st_size=0)
+
+            with mock.patch("leakwright.scanner.os.fstat", side_effect=fake_fstat):
+                grown = scan_directory(root, rules, Allowlist(), max_bytes=32)
+        self.assertEqual(grown.findings, [])
+        self.assertEqual(grown.files_scanned, 0)
+        self.assertEqual(grown.warnings, ["not scanned, larger than 32 bytes: growing.txt"])
+
+    def test_fdopen_failure_closes_descriptor_and_records_error(self) -> None:
+        opened: list[int] = []
+
+        def failing_fdopen(fd: int, mode: str):
+            opened.append(fd)
+            raise OSError(errno.EMFILE, "descriptor limit")
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.txt").write_text(aws_access_key_id() + "\n", encoding="utf-8")
+            with mock.patch("leakwright.scanner.os.fdopen", side_effect=failing_fdopen):
+                result = scan_directory(root, load_default_rules(), Allowlist())
+
+        self.assertEqual(len(opened), 1)
+        still_open = True
+        try:
+            os.fstat(opened[0])
+        except OSError:
+            still_open = False
+        if still_open:
+            os.close(opened[0])
+        self.assertFalse(still_open)
+        self.assertEqual(result.files_scanned, 0)
+        self.assertEqual(result.findings, [])
+        self.assertEqual(result.errors, ["unreadable: a.txt: descriptor limit"])
+
+    def test_fstat_error_is_reported_and_remaining_files_scanned(self) -> None:
+        real_fstat = os.fstat
+        calls = {"count": 0}
+
+        def flaky_fstat(fd: int):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise OSError(errno.EIO, "simulated fstat failure")
+            return real_fstat(fd)
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a_bad.txt").write_text(aws_access_key_id() + "\n", encoding="utf-8")
+            (root / "b_good.txt").write_text(github_token() + "\n", encoding="utf-8")
+            with mock.patch("leakwright.scanner.os.fstat", side_effect=flaky_fstat):
+                result = scan_directory(root, load_default_rules(), Allowlist())
+
+        self.assertEqual(calls["count"], 2)
+        self.assertEqual(result.errors, ["unreadable: a_bad.txt: simulated fstat failure"])
+        self.assertEqual(result.files_scanned, 1)
+        self.assertEqual([(f.path, f.rule_id) for f in result.findings], [("b_good.txt", "github-token")])
+
+    def test_staged_hunks_share_cap_and_allowlisted_chunks_not_counted(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git(repo, "init", "-b", "main")
+            target = repo / "hunks.txt"
+            target.write_text("".join(f"line {i}\n" for i in range(1, 31)), encoding="utf-8")
+            git(repo, "add", ".")
+            git(repo, "commit", "-m", "base")
+
+            lines = [f"line {i}" for i in range(1, 31)]
+            lines[1] = aws_access_key_id()
+            lines[24] = github_token()
+            target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            git(repo, "add", "hunks.txt")
+
+            with mock.patch("leakwright.scanner.MAX_FINDINGS_PER_FILE", 1):
+                capped = scan_staged(repo, load_default_rules(), Allowlist())
+            ignored = scan_staged(
+                repo, load_default_rules(), parse_allowlist("path:hunks.txt\n")
+            )
+
+        self.assertEqual(capped.files_scanned, 1)
+        self.assertEqual(len(capped.findings), 1)
+        self.assertEqual((capped.findings[0].line, capped.findings[0].rule_id), (2, "aws-access-key-id"))
+        self.assertEqual(capped.errors, ["truncated findings while scanning hunks.txt"])
+        self.assertEqual(ignored.findings, [])
+        self.assertEqual(ignored.files_scanned, 0)
+        self.assertEqual(ignored.errors, [])
+
+    def test_generic_rule_truncation_and_exact_limit_boundary(self) -> None:
+        pattern = r'key="([A-Za-z0-9]{16})"'
+        rule = Rule(
+            id="custom-generic",
+            description="Custom generic",
+            pattern=pattern,
+            regex=re.compile(pattern),
+            entropy=2.0,
+            secret_group=1,
+            keywords=("key=",),
+        )
+        first = "aB3xY9qR7mN2kL8p"
+        second = "zR8qW2pL9xC4vB7n"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "values.txt"
+            target.write_text(f'key="{first}"\nkey="{second}"\n', encoding="utf-8")
+            with mock.patch("leakwright.scanner.MAX_FINDINGS_PER_FILE", 1):
+                over = scan_directory(root, [rule], Allowlist())
+
+            target.write_text(f'key="{first}"\n', encoding="utf-8")
+            with mock.patch("leakwright.scanner.MAX_FINDINGS_PER_FILE", 1):
+                exact = scan_directory(root, [rule], Allowlist())
+
+        self.assertEqual([f.secret for f in over.findings], [first])
+        self.assertEqual(over.errors, ["truncated findings while scanning values.txt"])
+        self.assertEqual([f.secret for f in exact.findings], [first])
+        self.assertEqual(exact.errors, [])
+
+    def test_secret_group_index_error_and_group_fallback(self) -> None:
+        def rule_for(pattern: str, group: int) -> Rule:
+            return Rule(
+                id="capture-test",
+                description="Capture test",
+                pattern=pattern,
+                regex=re.compile(pattern),
+                secret_group=group,
+            )
+
+        self.assertEqual(scan_text("tok=abcd", [rule_for(r"tok=([A-Za-z]+)", 2)]), [])
+        self.assertEqual(scan_text("b", [rule_for(r"(a)?b", 1)]), [])
+
+        fallback = scan_text("xx bbb yy", [rule_for(r"(?:(a+)|(b+))", 1)])
+        self.assertEqual([(f.secret, f.column, f.end_column) for f in fallback], [("bbb", 4, 7)])
+
+        later_group = scan_text("b", [rule_for(r"(a)?(b)(c)?", 3)])
+        self.assertEqual([(f.secret, f.column, f.end_column) for f in later_group], [("b", 1, 2)])
+
+    def test_relative_path_fallbacks(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(_relative(root, root), root.name)
+            (root / "only.txt").write_text(aws_access_key_id() + "\n", encoding="utf-8")
+            with mock.patch("leakwright.scanner.os.path.relpath", side_effect=ValueError("cross-drive")):
+                result = scan_directory(root, load_default_rules(), Allowlist())
+
+        self.assertEqual(result.errors, [])
+        self.assertEqual([f.path for f in result.findings], ["only.txt"])
 
 
 if __name__ == "__main__":
