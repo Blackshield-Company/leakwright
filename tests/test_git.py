@@ -57,6 +57,43 @@ class GitTests(unittest.TestCase):
         self.assertEqual(findings[0].line, 5)
         self.assertEqual(findings[0].commit, "abc123")
 
+    def test_c_quoted_diff_paths_with_space_and_trailing_tab(self) -> None:
+        diff = "\n".join(
+            [
+                'diff --git "a/has\\"quote and space.txt" "b/has\\"quote and space.txt"',
+                "--- /dev/null",
+                '+++ "b/has\\"quote and space.txt"\t',
+                "@@ -0,0 +1 @@",
+                "+first",
+                'diff --git "a/both\\\\and space.txt" "b/both\\\\and space.txt"',
+                "--- /dev/null",
+                '+++ "b/both\\\\and space.txt"\t',
+                "@@ -0,0 +2,2 @@",
+                "+alpha",
+                "+beta",
+                'diff --git "a/tab and \\"quote\\t.txt" "b/tab and \\"quote\\t.txt"',
+                "--- /dev/null",
+                '+++ "b/tab and \\"quote\\t.txt"\t',
+                "@@ -0,0 +1 @@",
+                "+tab",
+                "diff --git a/plain space.txt b/plain space.txt",
+                "--- /dev/null",
+                "+++ b/plain space.txt\t",
+                "@@ -0,0 +3 @@",
+                "+plain",
+            ]
+        )
+        chunks = added_chunks(diff)
+        self.assertEqual(
+            [(c.path, c.start_line, c.text) for c in chunks],
+            [
+                ('has"quote and space.txt', 1, "first"),
+                ("both\\and space.txt", 2, "alpha\nbeta"),
+                ('tab and "quote\t.txt', 1, "tab"),
+                ("plain space.txt", 3, "plain"),
+            ],
+        )
+
     def test_added_line_that_looks_like_a_header(self) -> None:
         diff = "\n".join(
             [

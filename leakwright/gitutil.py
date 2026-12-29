@@ -214,11 +214,11 @@ def added_chunks(diff_text: str, commit: str | None = None) -> list[AddedChunk]:
 
 
 def _parse_git_path(spec: str) -> str | None:
+    if "\t" in spec:
+        # Git appends a tab after paths with spaces, including quoted ones; their own tabs are escaped.
+        spec = spec.split("\t", 1)[0]
     if len(spec) >= 2 and spec[0] == '"' and spec[-1] == '"':
         spec = _git_unquote(spec)
-    elif "\t" in spec:
-        # Git appends a tab after unquoted paths that contain spaces; keep the path's own spaces.
-        spec = spec.split("\t", 1)[0]
     if spec == "/dev/null":
         return None
     if spec.startswith("a/") or spec.startswith("b/"):
