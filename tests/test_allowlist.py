@@ -5,7 +5,7 @@ from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from leakwright.allowlist import Allowlist, glob_match, load_allowlist, parse_allowlist
+from leakwright.allowlist import Allowlist, discover_allowlist, glob_match, load_allowlist, parse_allowlist
 from leakwright.cli import main
 from leakwright.errors import LeakwrightError
 from leakwright.rules import load_default_rules
@@ -159,6 +159,57 @@ class AllowlistTests(unittest.TestCase):
                 self.assertEqual(main(["scan", str(root), "--quiet"]), 2)
             self.assertIn("cannot read allowlist", err.getvalue())
             self.assertNotIn("Traceback", err.getvalue())
+
+
+    def test_question_mark_glob_and_trailing_slash(self) -> None:
+        self.assertTrue(glob_match("src/a.py", "src/?.py"))
+        self.assertFalse(glob_match("src/ab.py", "src/?.py"))
+        self.assertFalse(glob_match("src/.py", "src/?.py"))
+        self.assertTrue(glob_match("src/x/b.py", "src/?/b.py"))
+        self.assertFalse(glob_match("src/x/y/b.py", "src/?/b.py"))
+        self.assertFalse(glob_match("src/ab/b.py", "src/?/b.py"))
+
+        self.assertTrue(glob_match("vendor/a/b.py", "vendor/"))
+        self.assertFalse(glob_match("vendor", "vendor/"))
+        self.assertFalse(glob_match("other/a.py", "vendor/"))
+        self.assertTrue(glob_match(".\\vendor\\a.py", "./vendor/"))
+        self.assertTrue(glob_match("././src/app.py", "//src/*.py"))
+
+    def test_regex_allowlist_matches_line_text_around_secret(self) -> None:
+        secret = aws_access_key_id()
+        allow = parse_allowlist("regex:approved-by-sec-team\n")
+        self.assertFalse(allow.ignores_secret(secret, ["unrelated context"]))
+        self.assertTrue(allow.ignores_secret(secret, ["prefix approved-by-sec-team suffix"]))
+        self.assertTrue(allow.ignores_secret("approved-by-sec-team-token", ["x"]))
+
+        rules = load_default_rules()
+        marked = secret + "  approved-by-sec-team\n"
+        self.assertEqual(scan_text(marked, rules, allow=allow), [])
+        nearby = secret + "\nunrelated approved-by-sec-team\n"
+        found = scan_text(nearby, rules, allow=allow)
+        self.assertEqual(len(found), 1)
+        self.assertEqual((found[0].line, found[0].rule_id), (1, "aws-access-key-id"))
+
+    def test_allowlist_error_origin_missing_file_and_directory_candidate(self) -> None:
+        with self.assertRaises(LeakwrightError) as caught:
+            parse_allowlist("# ok\npath:ok\n\nregex:[\n", origin="project.ignore")
+        self.assertIn("project.ignore:4: invalid regex", str(caught.exception))
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(LeakwrightError, "cannot read allowlist"):
+                load_allowlist(root / "missing.ignore")
+
+            candidate = root / ".leakwrightignore"
+            candidate.mkdir()
+            empty = discover_allowlist(root)
+            self.assertEqual(empty, Allowlist())
+
+            candidate.rmdir()
+            candidate.write_text("path:generated/**\n", encoding="utf-8")
+            discovered = discover_allowlist(root)
+            self.assertTrue(discovered.ignores_path("generated/out.txt"))
+            self.assertFalse(discovered.ignores_path("src/out.txt"))
 
 
 if __name__ == "__main__":

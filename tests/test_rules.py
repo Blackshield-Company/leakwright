@@ -1,4 +1,5 @@
 import json
+import re
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
@@ -215,6 +216,114 @@ class RuleMatchTests(unittest.TestCase):
         ]
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0].secret, value)
+
+
+class RuleValidationEdgeTests(unittest.TestCase):
+    def test_bare_list_rules_defaults_normalization_and_multiline(self) -> None:
+        payload = [
+            {"id": "  first-rule  ", "description": "  First rule  ", "regex": "ALPHA", "severity": " HIGH "},
+            {"id": "second-rule", "description": "Second rule", "regex": "^beta$"},
+        ]
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rules.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            rules = load_rules(path)
+
+            with self.assertRaisesRegex(LeakwrightError, "cannot read rules file"):
+                load_rules(Path(tmp) / "absent.json")
+
+        self.assertEqual([r.id for r in rules], ["first-rule", "second-rule"])
+        self.assertEqual(rules[0].description, "First rule")
+        self.assertEqual(rules[0].severity, "high")
+        self.assertEqual(rules[1].severity, "medium")
+        self.assertIsNone(rules[1].entropy)
+        self.assertEqual(rules[1].secret_group, 0)
+        self.assertEqual(rules[1].keywords, ())
+        self.assertEqual(rules[1].exclude_paths, ())
+        self.assertFalse(rules[1].mixed)
+        self.assertFalse(rules[1].skip_placeholders)
+        for rule in rules:
+            self.assertTrue(rule.regex.flags & re.MULTILINE)
+
+        found = scan_text("ALPHA\nbeta", rules)
+        self.assertEqual([(f.rule_id, f.line) for f in found], [("first-rule", 1), ("second-rule", 2)])
+
+    def test_rule_validation_error_messages_cover_fields(self) -> None:
+        base = {"id": "r1", "description": "Test rule", "regex": "x{10}"}
+        cases: list[tuple[dict, str]] = [
+            ({"id": None}, "missing id"),
+            ({"id": "   "}, "missing id"),
+            ({"description": 7}, "missing description"),
+            ({"description": " "}, "missing description"),
+            ({"regex": ""}, "missing regex"),
+            ({"regex": 99}, "missing regex"),
+            ({"severity": "  "}, "invalid severity"),
+            ({"severity": 3}, "invalid severity"),
+            ({"entropy": "high"}, "entropy must be a number"),
+            ({"entropy": True}, "entropy must be a number"),
+            ({"entropy": -0.01}, "entropy must be a finite non-negative number"),
+            ({"secret_group": "0"}, "secret_group must be a non-negative integer"),
+            ({"secret_group": 0.5}, "secret_group must be a non-negative integer"),
+            ({"secret_group": -1}, "secret_group must be a non-negative integer"),
+            ({"keywords": "abc"}, "keywords must be a list of strings"),
+            ({"keywords": ["ok", 1]}, "keywords must be a list of strings"),
+            ({"exclude_paths": "*.py"}, "exclude_paths must be a list of strings"),
+            ({"exclude_paths": ["*.py", 3]}, "exclude_paths must be a list of strings"),
+            ({"skip_placeholders": "true"}, "skip_placeholders must be true or false"),
+            ({"skip_placeholders": 1}, "skip_placeholders must be true or false"),
+        ]
+        missing_field = [
+            ({k: v for k, v in base.items() if k != "id"}, "missing id"),
+            ({k: v for k, v in base.items() if k != "description"}, "missing description"),
+            ({k: v for k, v in base.items() if k != "regex"}, "missing regex"),
+        ]
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rules.json"
+            for overrides, fragment in cases:
+                item = dict(base, **overrides)
+                with self.subTest(overrides=overrides):
+                    path.write_text(json.dumps({"rules": [base, item]}), encoding="utf-8")
+                    with self.assertRaises(LeakwrightError) as caught:
+                        load_rules(path)
+                    message = str(caught.exception)
+                    prefix = f"{path} rule 2: " if fragment.startswith("missing ") else "r1: "
+                    self.assertEqual(message, f"{prefix}{fragment}")
+
+            for item, fragment in [*missing_field, ("not-a-dict", "expected an object")]:
+                with self.subTest(fragment=fragment):
+                    path.write_text(json.dumps({"rules": [base, item]}), encoding="utf-8")
+                    with self.assertRaises(LeakwrightError) as caught:
+                        load_rules(path)
+                    self.assertEqual(str(caught.exception), f"{path} rule 2: {fragment}")
+
+            inf_payload = '{"rules":[{"id":"r1","description":"T","regex":"x","entropy":1e400}]}'
+            path.write_text(inf_payload, encoding="utf-8")
+            with self.assertRaisesRegex(LeakwrightError, "entropy must be a finite non-negative number"):
+                load_rules(path)
+
+    def test_configure_rules_disable_and_threshold_interaction(self) -> None:
+        rules = load_default_rules()
+        original_entropies = [r.entropy for r in rules]
+
+        scaled = configure_rules(rules, entropy_threshold="4.25")
+        self.assertEqual(len(scaled), len(rules))
+        for original, configured in zip(rules, scaled):
+            if original.entropy is None:
+                self.assertIs(configured, original)
+            else:
+                self.assertEqual(configured.entropy, 4.25)
+        self.assertEqual([r.entropy for r in rules], original_entropies)
+
+        disabled = configure_rules(rules, entropy_threshold=4.25, disable_entropy=True)
+        expected_specific = [r for r in rules if r.entropy is None]
+        self.assertEqual(disabled, expected_specific)
+
+        zero = configure_rules(rules, entropy_threshold=0)
+        self.assertEqual([r.entropy for r in zero if r.entropy is not None], [0.0, 0.0, 0.0, 0.0])
+
+        for bad in ("not-a-number", "nan", object()):
+            with self.subTest(bad=bad), self.assertRaisesRegex(LeakwrightError, "non-negative number"):
+                configure_rules(rules, entropy_threshold=bad)
 
 
 if __name__ == "__main__":
