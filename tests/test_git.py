@@ -256,6 +256,41 @@ class GitTests(unittest.TestCase):
             self.assertEqual(bom_findings[0].line, 6)
             self.assertEqual(bom_findings[0].column, 2)
 
+    def test_staged_and_history_per_file_truncation_reported(self) -> None:
+        secret = aws_access_key_id()
+        rules = load_default_rules()
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git(repo, "init", "-b", "main")
+            staged_file = repo / "staged.txt"
+            staged_file.write_text("".join(f"line {i}\n" for i in range(12)), encoding="utf-8")
+            git(repo, "add", ".")
+            git(repo, "commit", "-m", "base")
+
+            lines = [secret if i % 2 == 0 else f"line {i}" for i in range(12)]
+            staged_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            git(repo, "add", "staged.txt")
+            with mock.patch("leakwright.scanner.MAX_FINDINGS_PER_FILE", 5):
+                staged = scan_staged(repo, rules, Allowlist())
+            self.assertEqual(len(staged.findings), 5)
+            self.assertTrue(
+                any("truncated findings while scanning staged.txt" in e for e in staged.errors),
+                staged.errors,
+            )
+
+            history_file = repo / "history.txt"
+            history_file.write_text((secret + "\n") * 8, encoding="utf-8")
+            git(repo, "add", "history.txt")
+            git(repo, "commit", "-m", "add history secret")
+            with mock.patch("leakwright.scanner.MAX_FINDINGS_PER_FILE", 5):
+                history = scan_history(repo, rules, Allowlist())
+            history_findings = [f for f in history.findings if f.path == "history.txt"]
+            self.assertEqual(len(history_findings), 5)
+            self.assertTrue(
+                any("truncated findings while scanning history.txt" in e for e in history.errors),
+                history.errors,
+            )
+
     def test_malformed_ref_history_fails_cleanly(self) -> None:
         with TemporaryDirectory() as tmp:
             repo = Path(tmp)

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import bisect
+import errno
 import os
 import re
+import stat
 from pathlib import Path
 
 from leakwright.allowlist import Allowlist, glob_match
@@ -88,7 +90,9 @@ def scan_target(
             return scan_staged(repo, rules, allow)
         return scan_history(repo, rules, allow)
     if path.is_file():
-        return _scan_files([path], path.parent, rules, allow, max_bytes=max_bytes, verbose=verbose)
+        return _scan_files(
+            [path], path.parent, rules, allow, max_bytes=max_bytes, verbose=verbose, follow_symlinks=True
+        )
     if path.is_dir():
         return scan_directory(path, rules, allow, max_bytes=max_bytes, verbose=verbose)
     raise LeakwrightError(f"path does not exist: {path}")
@@ -135,12 +139,14 @@ def scan_history(repo: Path, rules: list[Rule], allow: Allowlist) -> ScanResult:
     for commit, diff_text in iter_history_diffs(repo):
         partial = _scan_chunks(added_chunks(diff_text, commit=commit), rules, allow)
         result.findings.extend(partial.findings)
+        result.errors.extend(partial.errors)
         result.files_scanned += partial.files_scanned
     for commit, message in iter_commit_messages(repo):
         result.findings.extend(
             scan_text(message, rules, path=COMMIT_MESSAGE_PATH, allow=allow, commit=commit)
         )
     result.findings = _dedupe_sort(result.findings)
+    result.errors = list(dict.fromkeys(result.errors))
     return result
 
 
@@ -153,7 +159,7 @@ def scan_text(
     commit: str | None = None,
     line_offset: int = 0,
 ) -> list[Finding]:
-    return _scan_text(
+    findings, _ = _scan_text(
         text,
         rules,
         path=path,
@@ -161,7 +167,9 @@ def scan_text(
         commit=commit,
         line_offset=line_offset,
         normalize_lines=True,
+        max_findings=MAX_FINDINGS_PER_FILE,
     )
+    return findings
 
 
 def _scan_text(
@@ -173,10 +181,11 @@ def _scan_text(
     commit: str | None = None,
     line_offset: int = 0,
     normalize_lines: bool = True,
-) -> list[Finding]:
+    max_findings: int,
+) -> tuple[list[Finding], bool]:
     allow = allow or Allowlist()
     if allow.ignores_path(path):
-        return []
+        return [], False
     text = _normalize(text) if normalize_lines else text
     lowered = text.lower()
     line_index = text.split("\n")
@@ -192,10 +201,18 @@ def _scan_text(
     findings: list[Finding] = []
     spans: list[tuple[int, int]] = []
     for rule in specific:
-        _collect(rule, text, lowered, line_index, starts, path, allow, commit, line_offset, findings, spans, gated=False)
+        if _collect(
+            rule, text, lowered, line_index, starts, path, allow, commit, line_offset,
+            findings, spans, gated=False, max_findings=max_findings,
+        ):
+            return findings, True
     for rule in generic:
-        _collect(rule, text, lowered, line_index, starts, path, allow, commit, line_offset, findings, spans, gated=True)
-    return findings
+        if _collect(
+            rule, text, lowered, line_index, starts, path, allow, commit, line_offset,
+            findings, spans, gated=True, max_findings=max_findings,
+        ):
+            return findings, True
+    return findings, False
 
 
 def _scan_files(
@@ -206,33 +223,51 @@ def _scan_files(
     *,
     max_bytes: int,
     verbose: bool,
+    follow_symlinks: bool = False,
 ) -> ScanResult:
     result = ScanResult()
     root = root.resolve()
+    nofollow = getattr(os, "O_NOFOLLOW", 0) if not follow_symlinks else 0
     for file_path in files:
         rel = _relative(file_path, root)
         if allow.ignores_path(rel):
             if verbose:
                 result.skipped.append(f"allowlist: {rel}")
             continue
-        try:
-            if not file_path.is_file():
-                continue
-            size = file_path.stat().st_size
-        except OSError as exc:
-            result.errors.append(f"unreadable: {rel}: {exc.strerror or exc}")
-            continue
         if file_path.suffix.lower() in BINARY_SUFFIXES:
             if verbose:
                 result.skipped.append(f"binary: {rel}")
             continue
-        if size > max_bytes:
-            result.warnings.append(f"not scanned, larger than {max_bytes} bytes: {rel}")
+        if not follow_symlinks and not nofollow and file_path.is_symlink():
+            continue
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | nofollow
+        try:
+            fd = os.open(file_path, flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP and not follow_symlinks:
+                continue
+            result.errors.append(f"unreadable: {rel}: {exc.strerror or exc}")
             continue
         try:
-            data = file_path.read_bytes()
+            handle = os.fdopen(fd, "rb")
         except OSError as exc:
+            os.close(fd)
             result.errors.append(f"unreadable: {rel}: {exc.strerror or exc}")
+            continue
+        with handle:
+            try:
+                info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                if info.st_size > max_bytes:
+                    result.warnings.append(f"not scanned, larger than {max_bytes} bytes: {rel}")
+                    continue
+                data = handle.read(max_bytes + 1)
+            except OSError as exc:
+                result.errors.append(f"unreadable: {rel}: {exc.strerror or exc}")
+                continue
+        if len(data) > max_bytes:
+            result.warnings.append(f"not scanned, larger than {max_bytes} bytes: {rel}")
             continue
         text = _decode_utf16(data)
         if text is None and b"\x00" in data[:8192]:
@@ -242,8 +277,11 @@ def _scan_files(
         if text is None:
             text = data.decode("utf-8", errors="replace")
         result.files_scanned += 1
-        result.findings.extend(scan_text(text, rules, path=rel, allow=allow))
-        if len(result.findings) > MAX_FINDINGS_PER_FILE * max(1, result.files_scanned):
+        file_findings, truncated = _scan_text(
+            text, rules, path=rel, allow=allow, max_findings=MAX_FINDINGS_PER_FILE
+        )
+        result.findings.extend(file_findings)
+        if truncated:
             result.errors.append(f"truncated findings while scanning {rel}")
     result.findings = _dedupe_sort(result.findings)
     return result
@@ -251,25 +289,36 @@ def _scan_files(
 
 def _scan_chunks(chunks: list, rules: list[Rule], allow: Allowlist) -> ScanResult:
     result = ScanResult()
-    seen_paths: set[tuple[str, str | None]] = set()
+    per_file: dict[tuple[str, str | None], list[Finding]] = {}
+    truncated: set[tuple[str, str | None]] = set()
     for chunk in chunks:
         if allow.ignores_path(chunk.path):
             continue
         key = (chunk.path, chunk.commit)
-        if key not in seen_paths:
-            seen_paths.add(key)
+        if key not in per_file:
+            per_file[key] = []
             result.files_scanned += 1
-        result.findings.extend(
-            _scan_text(
-                chunk.text,
-                rules,
-                path=chunk.path,
-                allow=allow,
-                commit=chunk.commit,
-                line_offset=max(chunk.start_line - 1, 0),
-                normalize_lines=False,
-            )
+        current = per_file[key]
+        file_findings, was_truncated = _scan_text(
+            chunk.text,
+            rules,
+            path=chunk.path,
+            allow=allow,
+            commit=chunk.commit,
+            line_offset=max(chunk.start_line - 1, 0),
+            normalize_lines=False,
+            max_findings=max(0, MAX_FINDINGS_PER_FILE - len(current)),
         )
+        current.extend(file_findings)
+        if was_truncated:
+            truncated.add(key)
+    for items in per_file.values():
+        result.findings.extend(items)
+    reported_paths: set[str] = set()
+    for key in per_file:
+        if key in truncated and key[0] not in reported_paths:
+            reported_paths.add(key[0])
+            result.errors.append(f"truncated findings while scanning {key[0]}")
     result.findings = _dedupe_sort(result.findings)
     return result
 
@@ -288,14 +337,13 @@ def _collect(
     spans: list[tuple[int, int]],
     *,
     gated: bool,
-) -> None:
+    max_findings: int,
+) -> bool:
     if rule.keywords and not any(word.lower() in lowered for word in rule.keywords):
-        return
+        return False
     regex = rule.regex
     assert hasattr(regex, "finditer")
     for match in regex.finditer(text):
-        if len(findings) >= MAX_FINDINGS_PER_FILE:
-            return
         start, end = _span(match, rule.secret_group)
         if start < 0 or end <= start:
             continue
@@ -316,6 +364,8 @@ def _collect(
                 continue
             if not is_random_enough(secret, rule.entropy):
                 continue
+        if len(findings) >= max_findings:
+            return True
         findings.append(
             Finding(
                 rule_id=rule.id,
@@ -331,6 +381,7 @@ def _collect(
             )
         )
         spans.append((start, end))
+    return False
 
 
 def _span(match: object, group: int) -> tuple[int, int]:

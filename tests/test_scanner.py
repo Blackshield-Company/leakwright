@@ -4,6 +4,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import mock
 
 from leakwright.allowlist import Allowlist, parse_allowlist
 from leakwright.cli import main
@@ -177,6 +179,79 @@ class ScannerTests(unittest.TestCase):
                 self.assertTrue(result.errors)
             finally:
                 locked_root.chmod(0o755)
+
+    def test_size_limit_applies_to_bytes_read(self) -> None:
+        secret = aws_access_key_id()
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "growing.txt"
+            target.write_text(secret + "\n", encoding="utf-8")
+            real_stat = Path.stat
+
+            def fake_stat(self, *args, **kwargs):
+                info = real_stat(self, *args, **kwargs)
+                if self == target:
+                    return SimpleNamespace(st_mode=info.st_mode, st_size=0)
+                return info
+
+            with mock.patch.object(Path, "stat", fake_stat):
+                result = scan_directory(root, load_default_rules(), Allowlist(), max_bytes=10)
+        self.assertEqual(result.findings, [])
+        self.assertEqual(result.files_scanned, 0)
+        self.assertEqual(len(result.warnings), 1)
+        self.assertIn("growing.txt", result.warnings[0])
+
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "O_NOFOLLOW"), "requires O_NOFOLLOW")
+    def test_symlink_swap_after_walk_not_followed(self) -> None:
+        secret = aws_access_key_id()
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "scan"
+            outside = base / "outside"
+            root.mkdir()
+            outside.mkdir()
+            victim = root / "victim.txt"
+            victim.write_text("clean\n", encoding="utf-8")
+            target = outside / "secret.txt"
+            target.write_text(secret + "\n", encoding="utf-8")
+
+            original = Path.is_symlink
+            state = {"done": False}
+
+            def swap(self):
+                result = original(self)
+                if self == victim and not state["done"]:
+                    state["done"] = True
+                    victim.unlink()
+                    victim.symlink_to(target)
+                return result
+
+            with mock.patch.object(Path, "is_symlink", swap):
+                result = scan_directory(root, load_default_rules(), Allowlist())
+        self.assertEqual(result.findings, [])
+        self.assertEqual(result.files_scanned, 0)
+
+    def test_per_file_finding_limit_reports_truncation(self) -> None:
+        secret = aws_access_key_id()
+        rules = load_default_rules()
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.txt").write_text((secret + "\n") * 8, encoding="utf-8")
+            (root / "b.txt").write_text((secret + "\n") * 8, encoding="utf-8")
+            with mock.patch("leakwright.scanner.MAX_FINDINGS_PER_FILE", 5):
+                result = scan_directory(root, rules, Allowlist())
+
+            (root / "a.txt").write_text((secret + "\n") * 5, encoding="utf-8")
+            (root / "b.txt").unlink()
+            with mock.patch("leakwright.scanner.MAX_FINDINGS_PER_FILE", 5):
+                exact = scan_directory(root, rules, Allowlist())
+
+        self.assertEqual(len(result.findings), 10)
+        self.assertEqual(len(result.errors), 2)
+        self.assertTrue(any("a.txt" in e for e in result.errors))
+        self.assertTrue(any("b.txt" in e for e in result.errors))
+        self.assertEqual(len(exact.findings), 5)
+        self.assertEqual(exact.errors, [])
 
     def test_utf32_files_with_bom_scanned(self) -> None:
         token = github_token()
