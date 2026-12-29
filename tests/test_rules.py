@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 
 from leakwright.allowlist import Allowlist
 from leakwright.errors import LeakwrightError
-from leakwright.rules import load_default_rules, load_rules
+from leakwright.rules import configure_rules, load_default_rules, load_rules
 from leakwright.scanner import scan_text
 from tests.support import ROOT
 from tests.support import (
@@ -121,6 +121,15 @@ class RuleMatchTests(unittest.TestCase):
             bad.write_bytes(b'{"rules": "\xff"}')
             with self.assertRaisesRegex(LeakwrightError, "cannot read rules file"):
                 load_rules(bad)
+
+    def test_configure_rules_rejects_non_finite_thresholds(self) -> None:
+        rules = load_default_rules()
+        for bad in (float("nan"), float("inf"), float("-inf"), -0.1, True, 10**400):
+            with self.subTest(bad=bad), self.assertRaises(LeakwrightError):
+                configure_rules(rules, entropy_threshold=bad)
+        configured = configure_rules(rules, entropy_threshold=4.25)
+        generic = next(rule for rule in configured if rule.id == "generic-high-entropy")
+        self.assertEqual(generic.entropy, 4.25)
 
     def test_invalid_rule_definitions_rejected(self) -> None:
         base = {"id": "r1", "description": "Test", "regex": "x{20}", "severity": "high"}

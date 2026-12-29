@@ -6,7 +6,7 @@ import re
 from leakwright.entropy import shannon_entropy
 
 FULL_LENGTH = 20
-_HEX = re.compile(r"[0-9a-f]{24,}|[0-9A-F]{24,}")
+_HEX = re.compile(r"[0-9a-fA-F]{16,}")
 
 _PLACEHOLDER_WORDS = re.compile(
     r"(?i)example|change[-_ ]?me|placeholder|dummy|redacted|x{4,}|\*{3,}|\.{3}"
@@ -50,8 +50,9 @@ def is_mixed(value: str) -> bool:
 
 def is_random_enough(value: str, threshold: float) -> bool:
     """Shannon entropy check. Short values and hex cannot reach the full score, so their bar is lower."""
+    adjusted = threshold
     if 1 < len(value) < FULL_LENGTH:
-        threshold *= math.log2(len(value)) / math.log2(FULL_LENGTH)
-    elif _HEX.fullmatch(value):
-        threshold *= 0.8
-    return shannon_entropy(value) >= threshold
+        adjusted *= math.log2(len(value)) / math.log2(FULL_LENGTH)
+    if _HEX.fullmatch(value):
+        adjusted *= 0.8
+    return shannon_entropy(value) >= adjusted

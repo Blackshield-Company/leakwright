@@ -50,12 +50,20 @@ def configure_rules(
     entropy_threshold: float | None = None,
     disable_entropy: bool = False,
 ) -> list[Rule]:
+    threshold: float | None = None
+    if entropy_threshold is not None:
+        try:
+            threshold = float(entropy_threshold)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise LeakwrightError("entropy threshold must be a non-negative number") from exc
+        if isinstance(entropy_threshold, bool) or not math.isfinite(threshold) or threshold < 0:
+            raise LeakwrightError("entropy threshold must be a non-negative number")
     prepared: list[Rule] = []
     for rule in rules:
         if rule.entropy is not None and disable_entropy:
             continue
-        if rule.entropy is not None and entropy_threshold is not None:
-            rule = replace(rule, entropy=entropy_threshold)
+        if rule.entropy is not None and threshold is not None:
+            rule = replace(rule, entropy=threshold)
         prepared.append(rule)
     return prepared
 
