@@ -150,6 +150,27 @@ class ScannerTests(unittest.TestCase):
             self.assertEqual(code, 1, err.getvalue())
             self.assertNotIn(secret, out.getvalue())
 
+    def test_large_max_bytes_reads_files_without_allocation_overflow(self) -> None:
+        secret = aws_access_key_id()
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "small.txt").write_text(secret + "\n", encoding="utf-8")
+            rules = load_default_rules()
+            for max_bytes in (10**12, 10**30, (1 << 63) - 1):
+                with self.subTest(max_bytes=max_bytes):
+                    result = scan_directory(root, rules, Allowlist(), max_bytes=max_bytes)
+                    self.assertEqual(result.errors, [])
+                    self.assertEqual(result.warnings, [])
+                    self.assertEqual(result.files_scanned, 1)
+                    self.assertEqual([f.rule_id for f in result.findings], ["aws-access-key-id"])
+
+            out, err = StringIO(), StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = main(["scan", str(root), "--max-bytes", str(10**30), "--quiet"])
+            self.assertEqual(code, 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertNotIn("Traceback", err.getvalue())
+
     @unittest.skipIf(os.name == "nt", "POSIX symlink semantics")
     def test_explicit_file_through_symlinked_parent_uses_relative_name(self) -> None:
         with TemporaryDirectory() as tmp:

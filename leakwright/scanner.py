@@ -263,7 +263,15 @@ def _scan_files(
                 if info.st_size > max_bytes:
                     result.warnings.append(f"not scanned, larger than {max_bytes} bytes: {rel}")
                     continue
-                data = handle.read(max_bytes + 1)
+                chunks: list[bytes] = []
+                remaining = max_bytes + 1
+                while remaining > 0:
+                    chunk = handle.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                data = b"".join(chunks)
             except OSError as exc:
                 result.errors.append(f"unreadable: {rel}: {exc.strerror or exc}")
                 continue
